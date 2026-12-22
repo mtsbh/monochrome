@@ -1,4 +1,7 @@
-//js/api.js
+import { listenStream, fetchListen, fetchAlternate, resolveCatalogId } from './source-picker.js';
+import { readHedged } from './download-hedge.js';
+import { ensurePlaybackSession, withPlaybackSession } from './playback-session.js';
+import { getQobuzStream, isQobuzId } from './qobuz-fallback.js';
 import {
     RATE_LIMIT_ERROR_MESSAGE,
     deriveTrackQuality,
@@ -7,100 +10,36 @@ import {
     getExtensionFromBlob,
     getTrackDiscNumber,
     normalizeQualityToken,
-    isAtmosQuality,
-    isAc4AtmosQuality,
     getTrackCoverId,
     getCoverBlob,
 } from './utils.js';
-import {
-    preferDolbyAtmosSettings,
-    trackDateSettings,
-    devModeSettings,
-    unifiedPlaybackSettings,
-    deezerFallbackSettings,
-} from './storage.js';
+import { trackDateSettings, devModeSettings } from './storage.js';
 import { APICache } from './cache.js';
-import { DashDownloader } from './dash-downloader.ts';
-import { HlsDownloader } from './hls-downloader.js';
-import { getProxyUrl, wrapTidalUrl } from './proxy-utils.js';
+import { getProxyUrl } from './proxy-utils.js';
 import { loadFfmpeg, FfmpegError, ffmpeg } from './ffmpeg.js';
 import { triggerDownload, applyAudioPostProcessing } from './download-utils.ts';
 import { isCustomFormat } from './ffmpegFormats.ts';
 import { DownloadProgress } from './progressEvents.js';
+import { readBodyWithWatchdog } from './download-stream.js';
 import { resolveDownloadTotalBytes } from './downloadProgressUtils.js';
-import { readableStreamIterator } from './readableStreamIterator.js';
-import { tracksStreamerAPI } from './tracks-api.js';
-import { HiFiClient, TidalResponse } from './HiFi.ts';
-import { canBrowserStreamAtmosQuality } from './platform-detection.js';
+import { isSourceId, tracksStreamerAPI } from './tracks-api.js';
+import { COVER_PLACEHOLDER, isLegacyCover, legacyCoverUrl } from './covers.js';
 import {
     TrackAlbum,
     EnrichedAlbum,
     EnrichedTrack,
     ReplayGain,
-    PlaybackInfo,
     Track,
     Album,
     PreparedVideo,
     PreparedTrack,
 } from './container-classes.js';
 
-export const DASH_MANIFEST_UNAVAILABLE_CODE = 'DASH_MANIFEST_UNAVAILABLE';
-export const UNSUPPORTED_PLAYBACK_CODEC_CODE = 'UNSUPPORTED_PLAYBACK_CODEC';
+const DOWNLOAD_HEADERS_TIMEOUT_MS = 90000;
+const DOWNLOAD_SOURCE_ROUNDS = 3;
+
 export const STRICT_QUALITY_UNAVAILABLE_CODE = 'STRICT_QUALITY_UNAVAILABLE';
 export { resolveDownloadTotalBytes };
-let lastAudioSourceMissingNotifyAt = 0;
-const UNIFIED_PLAYBACK_RATE_LIMITED_UNTIL_KEY = 'unified-playback-rate-limited-until';
-const UNIFIED_PLAYBACK_RATE_LIMIT_DURATION_MS = 30 * 60 * 1000;
-const UNIFIED_TURNSTILE_JWT_KEY = 'unified-playback-turnstile-jwt';
-const UNIFIED_TURNSTILE_EXPIRY_KEY = 'unified-playback-turnstile-expiry';
-const UNIFIED_TURNSTILE_SITE_KEY = '0x4AAAAAADgxqF6QVMm0GLHH';
-const UNIFIED_TURNSTILE_EXPIRY_LEEWAY_SECONDS = 15;
-
-function createAudioSourceReportDetails(track, fallbackId, quality, intent, unifiedPlayback) {
-    const artistNames = Array.isArray(track?.artists)
-        ? track.artists.map((artist) => artist?.name || (typeof artist === 'string' ? artist : null)).filter(Boolean)
-        : [];
-    const artist =
-        artistNames.join(', ') ||
-        track?.artist?.name ||
-        (typeof track?.artist === 'string' ? track.artist : null) ||
-        null;
-    return {
-        track: {
-            id: track?.id ?? fallbackId ?? null,
-            title: track?.title || track?.name || null,
-            artist,
-            album:
-                track?.album?.title ||
-                track?.album?.name ||
-                (typeof track?.album === 'string' ? track.album : null) ||
-                null,
-            isrc: track?.isrc || null,
-            provider:
-                track?.provider || (String(track?.id ?? fallbackId ?? '').startsWith('apple:') ? 'apple' : 'tidal'),
-        },
-        requestedQuality: quality || null,
-        intent,
-        unifiedPlayback,
-    };
-}
-
-function notifyAudioSourceMissing(details = null) {
-    const now = Date.now();
-    if (now - lastAudioSourceMissingNotifyAt < 3000) return;
-    lastAudioSourceMissingNotifyAt = now;
-    import('./downloads.js')
-        .then((m) =>
-            m.showNotification('Could not find Audio Source', {
-                type: 'error',
-                details,
-                // Transient playback failure, not an actionable bug — don't
-                // offer a GitHub report link (it floods the tracker).
-                reportIssue: false,
-            })
-        )
-        .catch(() => {});
-}
 
 export class LosslessAPI {
     constructor(settings) {
@@ -110,9 +49,6 @@ export class LosslessAPI {
             ttl: 1000 * 60 * 30,
         });
         this.streamCache = new Map();
-        this.unifiedPlaybackRequests = new Map();
-        this.unifiedPlaybackFailures = new Map();
-        this.turnstileLoadPromise = null;
         this._combinedSearchUnavailable = false;
 
         setInterval(
@@ -138,7 +74,6 @@ export class LosslessAPI {
 
     async fetchWithRetry(relativePath, options = {}) {
         const type = options.type || 'api';
-        const isSearchRequest = relativePath.startsWith('/search/');
         const getInstances = async (forceRefresh = false) => {
             if (forceRefresh && this.settings && typeof this.settings.refreshInstances === 'function') {
                 try {
@@ -155,7 +90,7 @@ export class LosslessAPI {
                     throw new Error(`No user API instances configured for type: ${type}`);
                 }
             } else if (instances.length === 0) {
-                return [];
+                throw new Error(`No API instances configured for type: ${type}`);
             }
 
             if (options.minVersion) {
@@ -186,7 +121,7 @@ export class LosslessAPI {
         };
 
         const tryInstances = async (instances) => {
-            const maxTotalAttempts = instances.length * 2; // Allow some retries across instances
+            const maxTotalAttempts = instances.length * 2;
             let lastError = null;
             let instanceIndex = Math.floor(Math.random() * instances.length);
 
@@ -194,12 +129,11 @@ export class LosslessAPI {
                 const instance = instances[instanceIndex % instances.length];
                 const baseUrl = typeof instance === 'string' ? instance : instance.url;
 
-                const isTidal = baseUrl.includes('api.tidal.com') || baseUrl.includes('openapi.tidal.com');
                 const targetUrl = baseUrl.endsWith('/')
                     ? `${baseUrl}${relativePath.substring(1)}`
                     : `${baseUrl}${relativePath}`;
 
-                const url = isTidal ? wrapTidalUrl(targetUrl) : targetUrl;
+                const url = targetUrl;
 
                 try {
                     const response = await fetch(url, { signal: options.signal });
@@ -220,11 +154,11 @@ export class LosslessAPI {
                             .clone()
                             .json()
                             .catch(() => null);
-                        console.warn(
-                            `Auth failed (subStatus: ${errorData?.subStatus}) on ${baseUrl}. Trying next instance...`
-                        );
-                        instanceIndex++;
-                        continue;
+                        if (errorData?.subStatus === 11002) {
+                            console.warn(`Auth failed on ${baseUrl}. Trying next instance...`);
+                            instanceIndex++;
+                            continue;
+                        }
                     }
 
                     if (response.status >= 500) {
@@ -242,13 +176,6 @@ export class LosslessAPI {
                     instanceIndex++;
                     await delay(200);
                 }
-            }
-
-            // All proxy instances failed — fall back to direct TIDAL API via HiFiClient
-            try {
-                return await HiFiClient.instance.query(relativePath);
-            } catch (hifiErr) {
-                console.warn(`HiFiClient fallback also failed for ${relativePath}:`, hifiErr);
             }
 
             throw lastError || new Error(`All API instances failed for: ${relativePath}`);
@@ -269,58 +196,13 @@ export class LosslessAPI {
             return response;
         }
 
-        const shouldTryNative =
-            type !== 'streaming' || relativePath.startsWith('/trackManifests') || relativePath.startsWith('/track');
-        let nativeError = null;
-
-        if (shouldTryNative) {
-            try {
-                if (import.meta.env.DEV) {
-                    console.log(relativePath);
-                }
-
-                // HiFiClient.query fans out across the native TIDAL endpoints used by the route
-                // implementation, including api.tidal.com and openapi.tidal.com where applicable.
-                return await HiFiClient.instance.query(relativePath);
-            } catch (err) {
-                if (options.directOnly) {
-                    throw err;
-                }
-
-                nativeError = err;
-
-                if (import.meta.env.DEV && isSearchRequest) {
-                    console.warn(
-                        `[search] native TIDAL query failed for ${relativePath}, trying HiFi worker instances`,
-                        err
-                    );
-                } else {
-                    console.warn(
-                        `Native TIDAL query failed for ${relativePath}. Falling back to configured HiFi API instances...`,
-                        err
-                    );
-                }
-            }
-        }
-
-        const firstInstances = await getInstances(false);
-
-        if (firstInstances.length === 0) {
-            // No proxy instances available — try HiFiClient directly
-            try {
-                return await HiFiClient.instance.query(relativePath);
-            } catch (err) {
-                throw new Error(`No API instances configured for type: ${type}`);
-            }
-        }
+        const isStreamingRequest = type === 'streaming';
+        const isUserInstancesOnly = !!options.userInstancesOnly;
 
         try {
-            return await tryInstances(firstInstances);
+            return await tryInstances(await getInstances(false));
         } catch (error) {
-            if (nativeError && (type === 'streaming' || options.userInstancesOnly)) {
-                throw nativeError;
-            }
-            if (type === 'streaming' || options.userInstancesOnly) {
+            if (isStreamingRequest || isUserInstancesOnly) {
                 throw error;
             }
         }
@@ -328,11 +210,10 @@ export class LosslessAPI {
         try {
             return await tryInstances(await getInstances(true));
         } catch (error) {
-            // GRRRRR T YOU PISS ME OFFFF
-            if (nativeError && /^No (user )?API instances configured/.test(error?.message || '')) {
+            if (/^No (user )?API instances configured/.test(error?.message || '')) {
                 throw new Error(
                     "This is an error on the DSPs end :( their v1 API is down, and sadly we're unable to fix it on our side. It should resolve itself after some time, however.",
-                    { cause: nativeError }
+                    { cause: error }
                 );
             }
             throw error;
@@ -458,7 +339,6 @@ export class LosslessAPI {
 
         if (albumIdsToFetch.length === 0) return tracks;
 
-        // Limit the number of albums to fetch to prevent spamming
         const limitedIds = albumIdsToFetch.slice(0, maxRequests);
         if (albumIdsToFetch.length > maxRequests) {
             console.warn(`[Enrich] Too many albums to fetch (${albumIdsToFetch.length}). limiting to ${maxRequests}.`);
@@ -466,7 +346,6 @@ export class LosslessAPI {
 
         const albumDateMap = new Map();
 
-        // Chunk requests to avoid spamming
         const chunkSize = 5;
         for (let i = 0; i < limitedIds.length; i += chunkSize) {
             const chunk = limitedIds.slice(i, i + chunkSize);
@@ -486,6 +365,80 @@ export class LosslessAPI {
                 return { ...track, album: { ...track.album, releaseDate: albumDateMap.get(track.album.id) } };
             }
             return track;
+        });
+    }
+
+    async enrichTracksWithAlbumCover(tracks, maxRequests = 20) {
+        if (!Array.isArray(tracks) || tracks.length === 0) return tracks;
+
+        const albumIdsToFetch = [];
+        for (const track of tracks) {
+            if (!track?.album?.cover && track?.album?.id && !albumIdsToFetch.includes(track.album.id)) {
+                albumIdsToFetch.push(track.album.id);
+            }
+        }
+
+        if (albumIdsToFetch.length === 0) return tracks;
+
+        const limitedIds = albumIdsToFetch.slice(0, maxRequests);
+
+        const coverMap = new Map();
+        const chunkSize = 5;
+        for (let i = 0; i < limitedIds.length; i += chunkSize) {
+            const chunk = limitedIds.slice(i, i + chunkSize);
+            const results = await Promise.allSettled(chunk.map((id) => this.getAlbum(id)));
+            for (let j = 0; j < results.length; j++) {
+                const r = results[j];
+                if (r.status === 'fulfilled' && r.value?.album?.cover) {
+                    coverMap.set(chunk[j], r.value.album.cover);
+                }
+            }
+        }
+
+        if (coverMap.size === 0) return tracks;
+
+        return tracks.map((track) => {
+            if (!track?.album?.cover && track?.album?.id && coverMap.has(track.album.id)) {
+                return { ...track, album: { ...track.album, cover: coverMap.get(track.album.id) } };
+            }
+            return track;
+        });
+    }
+
+    async enrichArtistsWithPicture(artists, maxRequests = 10) {
+        if (!Array.isArray(artists) || artists.length === 0) return artists;
+
+        const idsToFetch = [];
+        for (const artist of artists) {
+            if (!artist?.picture && artist?.id && !idsToFetch.includes(artist.id)) {
+                idsToFetch.push(artist.id);
+            }
+        }
+
+        if (idsToFetch.length === 0) return artists;
+
+        const limitedIds = idsToFetch.slice(0, maxRequests);
+
+        const pictureMap = new Map();
+        const chunkSize = 5;
+        for (let i = 0; i < limitedIds.length; i += chunkSize) {
+            const chunk = limitedIds.slice(i, i + chunkSize);
+            const results = await Promise.allSettled(chunk.map((id) => this.getArtist(id, { lightweight: true })));
+            for (let j = 0; j < results.length; j++) {
+                const r = results[j];
+                if (r.status === 'fulfilled' && r.value?.picture) {
+                    pictureMap.set(chunk[j], r.value.picture);
+                }
+            }
+        }
+
+        if (pictureMap.size === 0) return artists;
+
+        return artists.map((artist) => {
+            if (!artist?.picture && artist?.id && pictureMap.has(artist.id)) {
+                return { ...artist, picture: pictureMap.get(artist.id) };
+            }
+            return artist;
         });
     }
 
@@ -554,7 +507,6 @@ export class LosslessAPI {
                 return null;
             }
 
-            // Check if it's a DASH manifest (XML)
             if (decoded.includes('<MPD')) {
                 const blob = new Blob([decoded], { type: 'application/dash+xml' });
                 return URL.createObjectURL(blob);
@@ -592,13 +544,11 @@ export class LosslessAPI {
         const unique = new Map();
 
         for (const album of albums) {
-            // Key based on title and numberOfTracks (excluding duration and explicit)
             const key = JSON.stringify([album.title, album.numberOfTracks || 0]);
 
             if (unique.has(key)) {
                 const existing = unique.get(key);
 
-                // Priority 1: Explicit
                 if (album.explicit && !existing.explicit) {
                     unique.set(key, album);
                     continue;
@@ -607,7 +557,6 @@ export class LosslessAPI {
                     continue;
                 }
 
-                // Priority 2: More Metadata Tags (if explicit status is same)
                 const existingTags = existing.mediaMetadata?.tags?.length || 0;
                 const newTags = album.mediaMetadata?.tags?.length || 0;
 
@@ -714,17 +663,13 @@ export class LosslessAPI {
             const data = await response.json();
             const normalized = this.normalizeSearchResponse(data, 'tracks');
             const preparedTracks = normalized.items.map((t) => this.prepareTrack(t));
-            const enrichedTracks = await this.enrichTracksWithAlbumDates(
-                await this.enrichTracksWithAlbumCover(preparedTracks)
-            );
+            const enrichedTracks = await this.enrichTracksWithAlbumCover(preparedTracks);
             const result = {
                 ...normalized,
                 items: enrichedTracks,
             };
 
-            if (!(response instanceof TidalResponse)) {
-                await this.cache.set('search_tracks', query, result);
-            }
+            await this.cache.set('search_tracks', query, result);
             return result;
         } catch (error) {
             if (error.name === 'AbortError') throw error;
@@ -752,9 +697,7 @@ export class LosslessAPI {
                 items: enrichedTracks,
             };
 
-            if (!(response instanceof TidalResponse)) {
-                await this.cache.set('search_tracks', cacheKey, result);
-            }
+            await this.cache.set('search_tracks', cacheKey, result);
             return result;
         } catch (error) {
             if (error.name === 'AbortError') throw error;
@@ -771,14 +714,14 @@ export class LosslessAPI {
             const response = await this.fetchWithRetry(`/search/?a=${encodeURIComponent(query)}`, options);
             const data = await response.json();
             const normalized = this.normalizeSearchResponse(data, 'artists');
+            const preparedArtists = normalized.items.map((a) => this.prepareArtist(a));
+            const enrichedArtists = await this.enrichArtistsWithPicture(preparedArtists);
             const result = {
                 ...normalized,
-                items: normalized.items.map((a) => this.prepareArtist(a)),
+                items: enrichedArtists,
             };
 
-            if (!(response instanceof TidalResponse)) {
-                await this.cache.set('search_artists', query, result);
-            }
+            await this.cache.set('search_artists', query, result);
             return result;
         } catch (error) {
             if (error.name === 'AbortError') throw error;
@@ -801,9 +744,7 @@ export class LosslessAPI {
                 items: this.deduplicateAlbums(preparedItems),
             };
 
-            if (!(response instanceof TidalResponse)) {
-                await this.cache.set('search_albums', query, result);
-            }
+            await this.cache.set('search_albums', query, result);
             return result;
         } catch (error) {
             if (error.name === 'AbortError') throw error;
@@ -825,9 +766,7 @@ export class LosslessAPI {
                 items: normalized.items.map((p) => this.preparePlaylist(p)),
             };
 
-            if (!(response instanceof TidalResponse)) {
-                await this.cache.set('search_playlists', query, result);
-            }
+            await this.cache.set('search_playlists', query, result);
             return result;
         } catch (error) {
             if (error.name === 'AbortError') throw error;
@@ -851,9 +790,7 @@ export class LosslessAPI {
                 items: normalized.items.map((v) => this.prepareVideo(v)),
             };
 
-            if (!(response instanceof TidalResponse)) {
-                await this.cache.set('search_videos', query, result);
-            }
+            await this.cache.set('search_videos', query, result);
             return result;
         } catch (error) {
             if (error.name === 'AbortError') throw error;
@@ -879,9 +816,7 @@ export class LosslessAPI {
             originalTrackUrl: data.OriginalTrackUrl || null,
         };
 
-        if (!(response instanceof TidalResponse)) {
-            await this.cache.set('video', id, result);
-        }
+        await this.cache.set('video', id, result);
         return result;
     }
 
@@ -892,27 +827,22 @@ export class LosslessAPI {
         const response = await this.fetchWithRetry(`/album/?id=${id}`);
         const jsonData = await response.json();
 
-        // Unwrap the data property if it exists
         const data = jsonData.data || jsonData;
 
         let album, tracksSection;
 
         if (data && typeof data === 'object' && !Array.isArray(data)) {
-            // Check for album metadata at root level
             if ('numberOfTracks' in data || 'title' in data) {
                 album = this.prepareAlbum(data);
             }
 
-            // Set tracksSection if items exist
             if ('items' in data) {
                 tracksSection = data;
 
-                // If we still don't have album but have items with tracks, try to extract album from first track
                 if (!album && data.items && data.items.length > 0) {
                     const firstItem = data.items[0];
                     const track = firstItem.item || firstItem;
 
-                    // Check if track has album property
                     if (track && track.album) {
                         album = this.prepareAlbum(track.album);
                     }
@@ -922,7 +852,6 @@ export class LosslessAPI {
 
         if (!album) throw new Error('Album not found');
 
-        // If album exists but has no artist, try to extract from tracks
         if (!album.artist && tracksSection?.items && tracksSection.items.length > 0) {
             const firstTrack = tracksSection.items[0];
             const track = firstTrack.item || firstTrack;
@@ -931,7 +860,6 @@ export class LosslessAPI {
             }
         }
 
-        // If album exists but has no releaseDate, try to extract from tracks
         if (!album.releaseDate && tracksSection?.items && tracksSection.items.length > 0) {
             const firstTrack = tracksSection.items[0];
             const track = firstTrack.item || firstTrack;
@@ -947,7 +875,6 @@ export class LosslessAPI {
 
         let tracks = (tracksSection?.items || []).map((i) => this.prepareTrack(i.item || i));
 
-        // Handle pagination if there are more tracks
         if (album && album.numberOfTracks > tracks.length) {
             let offset = tracks.length;
             const SAFE_MAX_TRACKS = 10000;
@@ -976,17 +903,8 @@ export class LosslessAPI {
                     const preparedItems = nextItems.map((i) => this.prepareTrack(i.item || i));
                     if (preparedItems.length === 0) break;
 
-                    // Safeguard: If API ignores offset, it returns the first page again.
-                    // Check if the first new item matches the very first track we have.
                     if (tracks.length > 0 && preparedItems[0].id === tracks[0].id) {
                         break;
-                    }
-
-                    // Also check if the first new item matches the last track we have (overlap check)
-                    if (tracks.length > 0 && preparedItems[0].id === tracks[tracks.length - 1].id) {
-                        // If it's just one overlap, maybe we should skip it?
-                        // But usually offset should be precise.
-                        // If we see exact same id as first track, it's definitely a loop.
                     }
 
                     tracks = tracks.concat(preparedItems);
@@ -998,7 +916,6 @@ export class LosslessAPI {
             }
         }
 
-        // Enrich tracks with album releaseDate if available
         if (album?.releaseDate) {
             tracks = tracks.map((track) => {
                 if (track.album && !track.album.releaseDate) {
@@ -1010,7 +927,10 @@ export class LosslessAPI {
 
         tracks = tracks.map((t) => {
             if (t.album) {
-                t.album = new TrackAlbum(t.album);
+                t.album = new TrackAlbum({
+                    ...t.album,
+                    cover: t.album.cover || album.cover,
+                });
             }
 
             return new Track(t);
@@ -1020,9 +940,7 @@ export class LosslessAPI {
 
         const result = { album, tracks };
 
-        if (!(response instanceof TidalResponse)) {
-            await this.cache.set('album', id, result);
-        }
+        await this.cache.set('album', id, result);
         return result;
     }
 
@@ -1033,23 +951,19 @@ export class LosslessAPI {
         const response = await this.fetchWithRetry(`/playlist/?id=${id}`);
         const jsonData = await response.json();
 
-        // Unwrap the data property if it exists
         const data = jsonData.data || jsonData;
 
         let playlist = null;
         let tracksSection = null;
 
-        // Check for direct playlist property (common in v2 responses)
         if (data.playlist) {
             playlist = data.playlist;
         }
 
-        // Check for direct items property
         if (data.items) {
             tracksSection = { items: data.items };
         }
 
-        // Fallback: iterate if we still missed something or if structure is flat array
         if (!playlist || !tracksSection) {
             const entries = Array.isArray(data) ? data : [data];
             for (const entry of entries) {
@@ -1068,7 +982,6 @@ export class LosslessAPI {
             }
         }
 
-        // Fallback 2: If we have a list of entries but no explicit playlist object, try to find one that looks like a playlist
         if (!playlist && Array.isArray(data)) {
             for (const entry of data) {
                 if (entry && typeof entry === 'object' && ('uuid' in entry || 'numberOfTracks' in entry)) {
@@ -1082,7 +995,6 @@ export class LosslessAPI {
 
         let tracks = (tracksSection?.items || []).map((i) => this.prepareTrack(i.item || i));
 
-        // Handle pagination if there are more tracks
         if (playlist.numberOfTracks > tracks.length) {
             let offset = tracks.length;
             const SAFE_MAX_TRACKS = 10000;
@@ -1111,8 +1023,6 @@ export class LosslessAPI {
                     const preparedItems = nextItems.map((i) => this.prepareTrack(i.item || i));
                     if (preparedItems.length === 0) break;
 
-                    // Safeguard: If API ignores offset, it returns the first page again.
-                    // Check if the first new item matches the very first track we have.
                     if (tracks.length > 0 && preparedItems[0].id === tracks[0].id) {
                         break;
                     }
@@ -1126,10 +1036,6 @@ export class LosslessAPI {
             }
         }
 
-        // Enrich tracks with album release dates
-        // Removed to reduce API load. Playlists can be very large.
-        // tracks = await this.enrichTracksWithAlbumDates(tracks);
-
         tracks = tracks.map((t) => {
             if (t.album) {
                 t.album = new TrackAlbum(t.album);
@@ -1140,9 +1046,7 @@ export class LosslessAPI {
 
         const result = { playlist, tracks };
 
-        if (!(response instanceof TidalResponse)) {
-            await this.cache.set('playlist', id, result);
-        }
+        await this.cache.set('playlist', id, result);
         return result;
     }
 
@@ -1162,8 +1066,6 @@ export class LosslessAPI {
 
         let tracks = items.map((i) => this.prepareTrack(i.item || i));
 
-        // Enrich tracks with album release dates
-        // Limited to reduce API load
         tracks = await this.enrichTracksWithAlbumDates(tracks, 10);
 
         tracks = tracks.map((t) => {
@@ -1184,9 +1086,7 @@ export class LosslessAPI {
         };
 
         const result = { mix, tracks };
-        if (!(response instanceof TidalResponse)) {
-            await this.cache.set('mix', id, result);
-        }
+        await this.cache.set('mix', id, result);
         return result;
     }
 
@@ -1222,8 +1122,15 @@ export class LosslessAPI {
                             'streaming',
                             'official homepage',
                             'youtube',
+                            'video channel',
+                            'free streaming',
                             'soundcloud',
                             'bandcamp',
+                            'patronage',
+                            'last.fm',
+                            'discogs',
+                            'songkick',
+                            'bandsintown',
                         ].includes(rel.type)
                     ) {
                         links.push({ type: rel.type, url: rel.url.resource });
@@ -1249,7 +1156,6 @@ export class LosslessAPI {
         const primaryResponse = await this.fetchWithRetry(`/artist/?id=${artistId}`);
         const primaryJsonData = await primaryResponse.json();
 
-        // Unwrap data property if it exists, then unwrap artist property if it exists
         let primaryData = primaryJsonData.data || primaryJsonData;
         const rawArtist = primaryData.artist || (Array.isArray(primaryData) ? primaryData[0] : primaryData);
 
@@ -1355,14 +1261,11 @@ export class LosslessAPI {
             (a, b) => new Date(b.releaseDate || 0) - new Date(a.releaseDate || 0)
         );
 
-        // Enrich tracks with album release dates
         const tracks = options.lightweight ? topTracks : await this.enrichTracksWithAlbumDates(topTracks);
 
         const result = { ...artist, albums, eps, tracks, videos };
 
-        if (!(primaryResponse instanceof TidalResponse)) {
-            await this.cache.set('artist', cacheKey, result);
-        }
+        await this.cache.set('artist', cacheKey, result);
         return result;
     }
 
@@ -1378,7 +1281,6 @@ export class LosslessAPI {
         }
 
         try {
-            // Use f parameter with skip_tracks=true to get toptracks from the dedicated endpoint
             const response = await this.fetchWithRetry(
                 `/artist/?f=${artistId}&skip_tracks=true&offset=${offset}&limit=${limit}`
             );
@@ -1392,15 +1294,12 @@ export class LosslessAPI {
                 data.tracks?.length
             );
 
-            // Extract tracks from the response
             let tracks = [];
 
-            // Check for tracks array directly (from toptracks endpoint)
             if (Array.isArray(data.tracks)) {
                 tracks = data.tracks;
             }
 
-            // Also scan for tracks in the data structure
             if (tracks.length === 0) {
                 const trackMap = new Map();
                 const isTrack = (v) => v?.id && v.duration;
@@ -1430,7 +1329,6 @@ export class LosslessAPI {
             tracks = tracks.map((t) => this.prepareTrack(t)).sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
             tracks = await this.enrichTracksWithAlbumDates(tracks);
 
-            // Safeguard: If API ignores offset, it returns the same first tracks
             const hasMore = tracks.length === limit && (offset === 0 || tracks[0]?.id !== options.firstTrackId);
             const result = {
                 tracks,
@@ -1439,9 +1337,7 @@ export class LosslessAPI {
                 hasMore,
             };
 
-            if (!(response instanceof TidalResponse)) {
-                await this.cache.set('artist', cacheKey, result);
-            }
+            await this.cache.set('artist', cacheKey, result);
             return result;
         } catch (e) {
             console.warn('Failed to fetch artist top tracks:', e);
@@ -1460,14 +1356,11 @@ export class LosslessAPI {
             });
             const data = await response.json();
 
-            // Handle various response structures
             const items = data.artists || data.items || data.data || (Array.isArray(data) ? data : []);
 
             const result = items.map((artist) => this.prepareArtist(artist));
 
-            if (!(response instanceof TidalResponse)) {
-                await this.cache.set('similar_artists', artistId, result);
-            }
+            await this.cache.set('similar_artists', artistId, result);
             return result;
         } catch (e) {
             console.warn('Failed to fetch similar artists:', e);
@@ -1488,16 +1381,14 @@ export class LosslessAPI {
                 if (data && data.text) {
                     const bio = {
                         text: data.text,
-                        source: data.source || 'Tidal',
+                        source: data.source || 'Catalog',
                     };
-                    if (!(response instanceof TidalResponse)) {
-                        await this.cache.set('artist', cacheKey, bio);
-                    }
+                    await this.cache.set('artist', cacheKey, bio);
                     return bio;
                 }
             }
         } catch (e) {
-            console.warn('Failed to fetch Tidal biography:', e);
+            console.warn('Failed to fetch artist biography:', e);
         }
         return null;
     }
@@ -1517,9 +1408,7 @@ export class LosslessAPI {
 
             const result = items.map((album) => this.prepareAlbum(album));
 
-            if (!(response instanceof TidalResponse)) {
-                await this.cache.set('similar_albums', albumId, result);
-            }
+            await this.cache.set('similar_albums', albumId, result);
             return result;
         } catch (e) {
             console.warn('Failed to fetch similar albums:', e);
@@ -1577,7 +1466,8 @@ export class LosslessAPI {
         }
 
         const shuffled = recommendedTracks.sort(() => 0.5 - Math.random());
-        return shuffled.slice(0, limit);
+        const sliced = shuffled.slice(0, limit);
+        return this.enrichTracksWithAlbumCover(sliced);
     }
 
     normalizeTrackResponse(apiResponse) {
@@ -1585,16 +1475,13 @@ export class LosslessAPI {
             return apiResponse;
         }
 
-        // unwrap { version, data } if present
         const raw = apiResponse.data ?? apiResponse;
 
-        // fabricate the track object expected by parseTrackLookup
         const trackStub = {
             duration: raw.duration ?? 0,
             id: raw.trackId ?? null,
         };
 
-        // return exactly what parseTrackLookup expects
         return [trackStub, raw];
     }
 
@@ -1618,18 +1505,6 @@ export class LosslessAPI {
 
     getAdaptiveTrackManifestFormats() {
         return ['FLAC_HIRES', 'FLAC', 'AACLC', 'HEAACV1', 'EAC3_JOC'];
-    }
-
-    shouldUseAdaptiveTrackManifest(download = false) {
-        if (download || typeof localStorage === 'undefined') {
-            return false;
-        }
-
-        try {
-            return (localStorage.getItem('adaptive-playback-quality') || '').toLowerCase() === 'auto';
-        } catch {
-            return false;
-        }
     }
 
     getAudioQualityFromManifestFormats(formats = []) {
@@ -1722,49 +1597,31 @@ export class LosslessAPI {
         const cached = await this.cache.get('recommendations', id);
         if (cached) return cached;
 
-        try {
-            const token = await HiFiClient.instance?.fetchToken?.().catch(() => null);
-            const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        return [];
+    }
 
-            const mixUrl = wrapTidalUrl(
-                `https://tidal.com/v1/tracks/${id}/mix?countryCode=US&locale=en_US&deviceType=BROWSER`
-            );
-            const mixResponse = await fetch(mixUrl, { headers });
-            if (!mixResponse.ok) {
-                throw new Error(`Failed to fetch track mix: HTTP ${mixResponse.status}`);
-            }
-            const mixJson = await mixResponse.json();
-            const mixId = mixJson.id || mixJson.data?.id;
-            if (!mixId) return [];
-
-            const itemsUrl = wrapTidalUrl(
-                `https://tidal.com/v1/mixes/${mixId}/items?countryCode=US&locale=en_US&deviceType=BROWSER`
-            );
-            const itemsResponse = await fetch(itemsUrl, { headers });
-            if (!itemsResponse.ok) {
-                throw new Error(`Failed to fetch mix items: HTTP ${itemsResponse.status}`);
-            }
-            const itemsJson = await itemsResponse.json();
-            let rawItems = itemsJson.items || itemsJson.data?.items || [];
-
-            if (rawItems.length > 0) {
-                const firstTrack = rawItems[0]?.item || rawItems[0]?.track || rawItems[0];
-                if (firstTrack && String(firstTrack.id) === String(id)) {
-                    rawItems = rawItems.slice(1);
-                }
-            }
-
-            const tracks = rawItems
-                .map((entry) => entry.item || entry.track || entry)
-                .filter((item) => item && (item.id || item.title))
-                .map((item) => this.prepareTrack(item));
-
-            await this.cache.set('recommendations', id, tracks);
-            return tracks;
-        } catch (error) {
-            console.error('Failed to fetch recommendations via track mix API:', error);
-            return [];
+    async getTrackFromDevMode(id, quality = 'LOSSLESS') {
+        const devBaseUrl = devModeSettings.getUrl().replace(/\/+$/, '');
+        const requestedQuality = normalizeQualityToken(quality) || quality || 'LOSSLESS';
+        const params = new URLSearchParams({
+            id: String(id),
+            quality: requestedQuality,
+            adaptive: 'false',
+        });
+        for (const format of this.getTrackManifestFormats(quality)) {
+            params.append('formats', format);
         }
+
+        const url = `${devBaseUrl}/trackManifests/?${params.toString()}`;
+        if (import.meta.env.DEV) {
+            console.log('[dev-mode]', url);
+        }
+        const response = await fetch(url);
+        if (!response.ok) {
+            throw new Error(`Dev mode request failed: ${response.status} ${response.statusText}`);
+        }
+        const jsonResponse = await response.json();
+        return this.parseTrackLookup(await this.normalizeTrackManifestResponse(jsonResponse, quality));
     }
 
     async getTrack(id, quality = 'LOSSLESS', { adaptive = false } = {}) {
@@ -1796,551 +1653,18 @@ export class LosslessAPI {
                 id: String(id),
                 quality: requestedQuality,
             });
-            if (quality === 'DOLBY_ATMOS' || preferDolbyAtmosSettings.isEnabled()) {
-                trackParams.set('immersiveAudio', 'true');
-            }
             response = await this.fetchWithRetry(`/track/?${trackParams.toString()}`, { type: 'streaming' });
             jsonResponse = await response.json();
             const playbackInfo = jsonResponse.data || jsonResponse;
             result = this.parseTrackLookup([{ id: Number(id), duration: 0 }, playbackInfo]);
         }
 
-        if (!(response instanceof TidalResponse)) {
-            await this.cache.set('track', cacheKey, result);
-        }
+        await this.cache.set('track', cacheKey, result);
         return result;
-    }
-
-    async getQobuzStreamUrl(isrc, quality = 'LOSSLESS') {
-        let qobuzInstances = [];
-        try {
-            qobuzInstances = await this.settings.getInstances('qobuz');
-        } catch {
-            // ignore
-        }
-
-        if (!qobuzInstances || qobuzInstances.length === 0) {
-            return null;
-        }
-
-        for (const instance of qobuzInstances) {
-            const rawUrl = typeof instance === 'string' ? instance : instance?.url;
-            if (!rawUrl || typeof rawUrl !== 'string') continue;
-            const baseUrl = rawUrl.replace(/\/+$/, '');
-            try {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 8000);
-
-                const trackRes = await fetch(
-                    getProxyUrl(`${baseUrl}/api/get-music?q=${encodeURIComponent(isrc)}&offset=0`),
-                    {
-                        signal: controller.signal,
-                    }
-                );
-                clearTimeout(timeoutId);
-                if (!trackRes.ok) continue;
-                const trackJson = await trackRes.json();
-
-                const tracks = trackJson.data?.tracks?.items || [];
-                const match = tracks.find((t) => t.isrc?.toLowerCase() === isrc.toLowerCase()) || tracks[0];
-
-                if (match && match.id) {
-                    const qobuzTrackId = match.id;
-                    const qobuzQualityMap = {
-                        HI_RES_LOSSLESS: '27',
-                        LOSSLESS: '6',
-                        HIGH: '5',
-                        LOW: '5',
-                    };
-                    const qobuzQuality = qobuzQualityMap[quality] || '6';
-
-                    const streamController = new AbortController();
-                    const streamTimeoutId = setTimeout(() => streamController.abort(), 8000);
-
-                    const streamRes = await fetch(
-                        getProxyUrl(`${baseUrl}/api/download-music?track_id=${qobuzTrackId}&quality=${qobuzQuality}`),
-                        { signal: streamController.signal }
-                    );
-                    clearTimeout(streamTimeoutId);
-                    if (!streamRes.ok) continue;
-                    const streamJson = await streamRes.json();
-
-                    // Skip preview-only results (sample:true) — e.g. our own
-                    // token-less qobuz-stream.js returns 30s previews — so we
-                    // fall through to a full-quality instance (qobuz.squid.wtf).
-                    if (streamJson.success && streamJson.data && streamJson.data.url && !streamJson.data.sample) {
-                        let rgInfo = null;
-                        if (match.audio_info) {
-                            rgInfo = {
-                                trackReplayGain: match.audio_info.replaygain_track_gain,
-                                trackPeakAmplitude: match.audio_info.replaygain_track_peak,
-                                albumReplayGain: match.audio_info.replaygain_album_gain,
-                                albumPeakAmplitude: match.audio_info.replaygain_album_peak,
-                            };
-                        }
-                        return { url: streamJson.data.url, rgInfo };
-                    }
-                }
-            } catch (e) {
-                console.warn(`Qobuz instance ${baseUrl} failed for ISRC ${isrc}:`, e);
-                continue;
-            }
-        }
-        return null;
-    }
-
-    async getQobuzStreamUrlByTrackId(qobuzTrackId, quality = 'LOSSLESS') {
-        let qobuzInstances = [];
-        try {
-            qobuzInstances = await this.settings.getInstances('qobuz');
-        } catch {
-            // ignore
-        }
-
-        if (!qobuzInstances || qobuzInstances.length === 0) return null;
-
-        const qobuzQualityMap = { HI_RES_LOSSLESS: '27', LOSSLESS: '6', HIGH: '5', LOW: '5' };
-        const qobuzQuality = qobuzQualityMap[quality] || '6';
-
-        for (const instance of qobuzInstances) {
-            const rawUrl = typeof instance === 'string' ? instance : instance?.url;
-            if (!rawUrl || typeof rawUrl !== 'string') continue;
-            const baseUrl = rawUrl.replace(/\/+$/, '');
-            try {
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 8000);
-                const streamRes = await fetch(
-                    `${baseUrl}/api/download-music?track_id=${qobuzTrackId}&quality=${qobuzQuality}`,
-                    { signal: controller.signal }
-                );
-                clearTimeout(timeoutId);
-                if (!streamRes.ok) continue;
-                const streamJson = await streamRes.json();
-                if (streamJson.success && streamJson.data?.url) {
-                    return { url: streamJson.data.url, rgInfo: null };
-                }
-            } catch (e) {
-                console.warn(`Qobuz instance ${baseUrl} failed for track ID ${qobuzTrackId}:`, e);
-                continue;
-            }
-        }
-        return null;
-    }
-
-    getDeezerStreamFormat(quality = 'LOSSLESS') {
-        const map = {
-            HI_RES_LOSSLESS: 'FLAC',
-            LOSSLESS: 'FLAC',
-            HIGH: 'MP3_320',
-            LOW: 'MP3_128',
-            NORMAL: 'MP3_128',
-        };
-        return map[quality] || map[normalizeQualityToken(quality)] || 'FLAC';
-    }
-
-    // Primary source. The server occasionally 500s on a resolved ID, and it only
-    // allows CORS from its own domains and localhost, so probe before trusting it.
-    async getTracksServerStreamUrl(id, track, quality) {
-        let result = null;
-        try {
-            result = await tracksStreamerAPI.resolveTrackStream(id, quality, { track });
-        } catch (err) {
-            console.debug('tracks.monochrome.st stream lookup failed:', err);
-        }
-        if (!result?.url) return null;
-
-        // A track that 500s by trackId often still streams by its recordingId.
-        const candidates = [result];
-        const recordingId = track?.recordingId;
-        if (recordingId && !result.url.endsWith(`/${recordingId}`)) {
-            candidates.push(tracksStreamerAPI.getStreamUrl(recordingId, quality, { track }));
-        }
-
-        for (const candidate of candidates) {
-            try {
-                const probe = await this.fetchWithTimeout(
-                    candidate.url,
-                    { headers: { Range: 'bytes=0-0' }, cache: 'no-store' },
-                    6000
-                );
-                probe.body?.cancel().catch(() => {});
-                if (probe.ok) return candidate;
-                console.debug(`tracks.monochrome.st stream probe failed (${probe.status}) for ${candidate.url}`);
-            } catch (err) {
-                console.debug('tracks.monochrome.st stream probe failed:', err);
-            }
-        }
-        return null;
-    }
-
-    // Fork fallback chain for tracks tracks.monochrome.st can't serve:
-    // Unified Playback (TIDAL IDs only), then Deezer and the self-hosted Qobuz proxy by ISRC.
-    async getForkFallbackStreamUrl(id, track, quality) {
-        const neutralRg = { trackReplayGain: 0, trackPeakAmplitude: 1, albumReplayGain: 0, albumPeakAmplitude: 1 };
-
-        if (/^\d{1,15}$/.test(String(id))) {
-            try {
-                const unified = await this.getUnifiedPlaybackStreamUrl(id, quality, {
-                    preferAdaptiveAuto: true,
-                    track,
-                    intent: 'stream',
-                });
-                // Encrypted streams needed the SW decrypter upstream removed, so skip them.
-                if (unified?.url && !unified.decryptionKey) return unified;
-            } catch (err) {
-                console.debug('Unified Playback fallback failed:', err);
-            }
-        }
-
-        if (!track?.isrc) return null;
-
-        const deezer = await this.getDeezerStreamUrl(track.isrc, quality);
-        if (deezer?.url) {
-            return {
-                url: deezer.url,
-                rgInfo: neutralRg,
-                provider: 'deezer',
-                deezerFormat: deezer.format,
-                deezerHiRes: deriveTrackQuality(track) === 'HI_RES_LOSSLESS',
-            };
-        }
-
-        const qobuz = await this.getQobuzStreamUrl(track.isrc, quality);
-        if (qobuz?.url) {
-            return { url: qobuz.url, rgInfo: qobuz.rgInfo || neutralRg, provider: 'qobuz' };
-        }
-
-        return null;
-    }
-
-    async getDeezerStreamUrl(isrc, quality = 'LOSSLESS') {
-        if (!isrc || !deezerFallbackSettings.isEnabled()) return null;
-        const baseUrl = deezerFallbackSettings.getApiBaseUrl().replace(/\/+$/, '');
-        if (!baseUrl) return null;
-        const format = this.getDeezerStreamFormat(quality);
-        const url = `${baseUrl}/stream/?isrc=${encodeURIComponent(isrc)}&format=${encodeURIComponent(format)}`;
-        try {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 12000);
-            const res = await fetch(getProxyUrl(url), { method: 'HEAD', signal: controller.signal });
-            clearTimeout(timeoutId);
-            if (!res.ok && res.status !== 405 && res.status !== 501) return null;
-        } catch (e) {
-            console.warn(`Deezer fallback failed for ISRC ${isrc}:`, e);
-            return null;
-        }
-        return { url, format, provider: 'deezer', rgInfo: null };
-    }
-
-    getLegacySourceQuality(quality = 'LOSSLESS', { preferAdaptiveAuto = false } = {}) {
-        let adaptiveQuality = null;
-        try {
-            adaptiveQuality =
-                typeof localStorage !== 'undefined'
-                    ? localStorage.getItem('adaptive-playback-quality') || 'auto'
-                    : null;
-        } catch {}
-        if (preferAdaptiveAuto && String(adaptiveQuality || '').toLowerCase() === 'auto') {
-            // Let the unified API check exact UHD and then exact HD cache keys.
-            return null;
-        }
-
-        const qualityMap = {
-            auto: 'UHD',
-            AUTO: 'UHD',
-            ADAPTIVE: 'UHD',
-            HI_RES_LOSSLESS: 'UHD',
-            LOSSLESS: 'HD',
-            HIGH: 'SD_HIGH',
-            LOW: 'SD_LOW',
-            NORMAL: 'SD_MEDIUM',
-            DOLBY_ATMOS_EAC3_HIGH: 'DOLBY_ATMOS_EAC3_HIGH',
-            DOLBY_ATMOS_EAC3_LOW: 'DOLBY_ATMOS_EAC3_LOW',
-            DOLBY_ATMOS_AC4_HIGH: 'DOLBY_ATMOS_AC4_HIGH',
-            DOLBY_ATMOS_AC4_LOW: 'DOLBY_ATMOS_AC4_LOW',
-        };
-        return qualityMap[quality] || qualityMap[normalizeQualityToken(quality)] || 'HD';
-    }
-
-    getUnifiedPlaybackRateLimitedUntil() {
-        try {
-            return Number(localStorage.getItem(UNIFIED_PLAYBACK_RATE_LIMITED_UNTIL_KEY) || 0);
-        } catch {
-            return this.unifiedPlaybackRateLimitedUntil || 0;
-        }
-    }
-
-    isUnifiedPlaybackRateLimited() {
-        return Date.now() < this.getUnifiedPlaybackRateLimitedUntil();
-    }
-
-    setUnifiedPlaybackRateLimited(response = null) {
-        const retryAfter = response?.headers?.get?.('Retry-After');
-        const seconds = Number(retryAfter);
-        const retryAt = Date.parse(retryAfter || '');
-        const until =
-            Number.isFinite(seconds) && seconds > 0
-                ? Date.now() + seconds * 1000
-                : Number.isFinite(retryAt)
-                  ? retryAt
-                  : Date.now() + UNIFIED_PLAYBACK_RATE_LIMIT_DURATION_MS;
-        this.unifiedPlaybackRateLimitedUntil = until;
-        try {
-            localStorage.setItem(UNIFIED_PLAYBACK_RATE_LIMITED_UNTIL_KEY, String(until));
-        } catch {}
-
-        for (const [key, value] of this.streamCache.entries()) {
-            if (value?.provider === 'legacy' || value?.provider === 'monochrome') {
-                this.streamCache.delete(key);
-            }
-        }
-
-        console.warn('Unified Playback API rate limited the client; temporarily falling back');
-    }
-
-    getLegacySelectedQualityInfo(trackInfo) {
-        if (!Array.isArray(trackInfo?.available_qualities)) return null;
-        return trackInfo.available_qualities.find((item) => item.quality === trackInfo.quality_selected) || null;
-    }
-
-    getLegacyCodecString(codec) {
-        const normalized = String(codec || '').toLowerCase();
-        if (normalized === 'flac') return 'fLaC';
-        if (normalized === 'opus') return 'Opus';
-        if (normalized === 'aac' || normalized === 'aac-lc' || normalized === 'mp4a') return 'mp4a.40.2';
-        if (['eac3', 'e-ac-3', 'eac3-joc', 'eac3_joc', 'ec-3'].includes(normalized)) return 'ec-3';
-        if (normalized === 'ac4' || normalized === 'ac-4') return 'ac-4';
-        return normalized;
-    }
-
-    getLegacyMimeType(qualityInfo = null) {
-        const codec = this.getLegacyCodecString(qualityInfo?.codec);
-        return codec ? `audio/mp4; codecs="${codec}"` : 'audio/mp4';
     }
 
     async canPlayLegacyStream(_trackInfo = null) {
         return false;
-    }
-
-    getLegacyQualityDisplay(trackInfo, qualityInfo = null) {
-        const quality = String(trackInfo?.quality_selected || trackInfo?.quality_requested || '')
-            .trim()
-            .toUpperCase();
-        if (qualityInfo?.bitDepth && qualityInfo?.sampleRate) {
-            const sampleRate =
-                qualityInfo.sampleRate === 44100 ? '44.1' : String(Math.round(qualityInfo.sampleRate / 1000));
-            const prefix = qualityInfo.bitDepth > 16 || qualityInfo.sampleRate > 48000 ? 'HD' : 'FLAC';
-            return `${prefix} ${qualityInfo.bitDepth}/${sampleRate}`;
-        }
-        return quality.replace(/^UHD_/, 'HD ').replace(/^HD_/, 'FLAC ').replace(/_/g, ' ');
-    }
-
-    async fetchWithTimeout(url, options = {}, timeout = 10000) {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), timeout);
-        try {
-            return await fetch(url, {
-                ...options,
-                signal: options.signal || controller.signal,
-            });
-        } finally {
-            clearTimeout(timeoutId);
-        }
-    }
-
-    async loadTurnstile() {
-        if (typeof window === 'undefined' || typeof document === 'undefined') {
-            throw new Error('Turnstile is only available in the browser');
-        }
-        if (window.turnstile) return window.turnstile;
-        if (this.turnstileLoadPromise) return this.turnstileLoadPromise;
-
-        this.turnstileLoadPromise = new Promise((resolve, reject) => {
-            const existing = document.querySelector('script[data-unified-playback-turnstile]');
-            if (existing) {
-                existing.addEventListener('load', () => resolve(window.turnstile), { once: true });
-                existing.addEventListener('error', () => reject(new Error('Failed to load Turnstile')), {
-                    once: true,
-                });
-                return;
-            }
-
-            const script = document.createElement('script');
-            script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-            script.async = true;
-            script.defer = true;
-            script.dataset.unifiedPlaybackTurnstile = 'true';
-            script.onload = () => resolve(window.turnstile);
-            script.onerror = () => reject(new Error('Failed to load Turnstile'));
-            document.head.appendChild(script);
-        }).finally(() => {
-            this.turnstileLoadPromise = null;
-        });
-
-        return this.turnstileLoadPromise;
-    }
-
-    getUnifiedTurnstileContainer() {
-        let panel = document.getElementById('unified-playback-turnstile-panel');
-        if (!panel) {
-            panel = document.createElement('div');
-            panel.id = 'unified-playback-turnstile-panel';
-            panel.style.position = 'fixed';
-            panel.style.right = '16px';
-            panel.style.bottom = '84px';
-            panel.style.zIndex = '9999';
-            panel.style.padding = '12px';
-            panel.style.border = '1px solid var(--border)';
-            panel.style.borderRadius = 'var(--radius-md)';
-            panel.style.background = 'var(--card)';
-            panel.style.color = 'var(--foreground)';
-            panel.style.boxShadow = '0 12px 32px rgba(0, 0, 0, 0.28)';
-            panel.style.display = 'none';
-            panel.innerHTML = `
-                <div style="font-weight: 600; margin-bottom: 0.5rem;">Cloudflare verification</div>
-                <div id="unified-playback-turnstile-container"></div>
-            `;
-            document.body.appendChild(panel);
-        }
-        return panel.querySelector('#unified-playback-turnstile-container');
-    }
-
-    async getUnifiedTurnstileResponse() {
-        const turnstile = await this.loadTurnstile();
-        const container = this.getUnifiedTurnstileContainer();
-        const panel = document.getElementById('unified-playback-turnstile-panel');
-        container.innerHTML = '';
-
-        return await new Promise((resolve, reject) => {
-            let widgetId = null;
-            let timeoutId = null;
-            let settled = false;
-            const finish = (error, token = null) => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(timeoutId);
-                // Remove the widget, but keep the container attached to the DOM.
-                // Cloudflare's SDK schedules an internal reset asynchronously when a
-                // widget settles, and it throws "Nothing to reset found for provided
-                // container" if the container was already detached. Hiding the panel
-                // instead of removing it keeps the container reachable so that
-                // cleanup can complete without erroring.
-                if (widgetId != null && turnstile.remove) {
-                    try {
-                        turnstile.remove(widgetId);
-                    } catch {}
-                }
-                if (panel) panel.style.display = 'none';
-                if (error) reject(error);
-                else resolve(token);
-            };
-            timeoutId = setTimeout(() => finish(new Error('Turnstile timed out')), 30000);
-
-            try {
-                widgetId = turnstile.render(container, {
-                    sitekey: UNIFIED_TURNSTILE_SITE_KEY,
-                    action: 'auth',
-                    execution: 'execute',
-                    appearance: 'interaction-only',
-                    theme: 'auto',
-                    'before-interactive-callback': () => {
-                        if (panel) panel.style.display = 'block';
-                    },
-                    callback: (token) => finish(null, token),
-                    'error-callback': () => finish(new Error('Turnstile failed')),
-                    'expired-callback': () => finish(new Error('Turnstile expired')),
-                });
-                turnstile.execute(widgetId);
-            } catch (error) {
-                finish(error);
-            }
-        });
-    }
-
-    getJwtExpiry(token) {
-        try {
-            const encoded = token.split('.')[1];
-            const normalized = encoded.replace(/-/g, '+').replace(/_/g, '/');
-            const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
-            return Number(JSON.parse(atob(padded)).exp || 0);
-        } catch {
-            return 0;
-        }
-    }
-
-    clearUnifiedTurnstileJwt() {
-        try {
-            localStorage.removeItem(UNIFIED_TURNSTILE_JWT_KEY);
-            localStorage.removeItem(UNIFIED_TURNSTILE_EXPIRY_KEY);
-        } catch {}
-    }
-
-    getCachedUnifiedTurnstileJwt() {
-        try {
-            const jwt = localStorage.getItem(UNIFIED_TURNSTILE_JWT_KEY);
-            const expiry = Number(localStorage.getItem(UNIFIED_TURNSTILE_EXPIRY_KEY) || 0);
-            if (!jwt || expiry <= Math.floor(Date.now() / 1000) + UNIFIED_TURNSTILE_EXPIRY_LEEWAY_SECONDS) {
-                this.clearUnifiedTurnstileJwt();
-                return null;
-            }
-            return jwt;
-        } catch {
-            return null;
-        }
-    }
-
-    async getUnifiedTurnstileJwt({ forceRefresh = false } = {}) {
-        if (!forceRefresh) {
-            const cachedJwt = this.getCachedUnifiedTurnstileJwt();
-            if (cachedJwt) return cachedJwt;
-            if (this._unifiedTurnstileJwtPromise) return this._unifiedTurnstileJwtPromise;
-        } else {
-            this.clearUnifiedTurnstileJwt();
-        }
-
-        const apiToken = unifiedPlaybackSettings.getApiToken().trim();
-        if (!apiToken) return null;
-
-        this._unifiedTurnstileJwtPromise = (async () => {
-            const turnstileToken = await this.getUnifiedTurnstileResponse();
-            const apiBaseUrl = unifiedPlaybackSettings.getApiBaseUrl().replace(/\/+$/, '');
-            const response = await this.fetchWithTimeout(
-                `${apiBaseUrl}/api/auth/turnstile`,
-                {
-                    method: 'POST',
-                    headers: {
-                        Authorization: `Bearer ${apiToken}`,
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({ turnstile_token: turnstileToken }),
-                    cache: 'no-store',
-                },
-                15000
-            );
-            if (!response.ok) {
-                throw new Error(`Unified Playback Turnstile exchange failed: ${response.status}`);
-            }
-
-            const data = await response.json();
-            const jwt = String(data.access_token || data.jwt || data.token || '').trim();
-            if (!jwt) {
-                throw new Error('Unified Playback Turnstile exchange returned no JWT');
-            }
-            const expiry = this.getJwtExpiry(jwt) || Math.floor(Date.now() / 1000) + 60 * 60;
-            localStorage.setItem(UNIFIED_TURNSTILE_JWT_KEY, jwt);
-            localStorage.setItem(UNIFIED_TURNSTILE_EXPIRY_KEY, String(expiry));
-            return jwt;
-        })().finally(() => {
-            this._unifiedTurnstileJwtPromise = null;
-        });
-
-        return this._unifiedTurnstileJwtPromise;
-    }
-
-    bytesToHex(bytes) {
-        return Array.from(bytes)
-            .map((byte) => byte.toString(16).padStart(2, '0'))
-            .join('');
     }
 
     escapeXml(value) {
@@ -2352,552 +1676,13 @@ export class LosslessAPI {
             .replace(/'/g, '&apos;');
     }
 
-    formatDurationForMpd(seconds) {
-        const duration = Number.isFinite(seconds) && seconds > 0 ? seconds : 3600;
-        return `PT${duration.toFixed(3).replace(/\.?0+$/, '')}S`;
-    }
-
-    readMp4Uint32(bytes, offset) {
-        if (offset + 4 > bytes.length) return null;
-        return ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
-    }
-
-    readMp4Uint64(bytes, offset) {
-        const high = this.readMp4Uint32(bytes, offset);
-        const low = this.readMp4Uint32(bytes, offset + 4);
-        if (high == null || low == null) return null;
-        return high * 2 ** 32 + low;
-    }
-
-    readMp4Type(bytes, offset) {
-        if (offset + 4 > bytes.length) return null;
-        return String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
-    }
-
-    findTopLevelMp4Boxes(buffer) {
-        const bytes = new Uint8Array(buffer);
-        const boxes = [];
-        let offset = 0;
-
-        while (offset + 8 <= bytes.length) {
-            const size32 = this.readMp4Uint32(bytes, offset);
-            const type = this.readMp4Type(bytes, offset + 4);
-            if (!size32 || !type) break;
-
-            let size = size32;
-            let headerSize = 8;
-            if (size32 === 1) {
-                size = this.readMp4Uint64(bytes, offset + 8);
-                headerSize = 16;
-            } else if (size32 === 0) {
-                size = bytes.length - offset;
-            }
-
-            if (!Number.isFinite(size) || size < headerSize || offset + size > bytes.length) break;
-            boxes.push({
-                type,
-                start: offset,
-                end: offset + size - 1,
-                size,
-                headerSize,
-            });
-            offset += size;
-        }
-
-        return boxes;
-    }
-
-    findMp4SidxInfo(buffer) {
-        const bytes = new Uint8Array(buffer);
-
-        for (let typeOffset = 4; typeOffset < bytes.length - 32; typeOffset++) {
-            if (this.readMp4Type(bytes, typeOffset) !== 'sidx') continue;
-
-            const boxStart = typeOffset - 4;
-            let size = this.readMp4Uint32(bytes, boxStart);
-            let payloadOffset = typeOffset + 4;
-            if (size === 1) {
-                size = this.readMp4Uint64(bytes, boxStart + 8);
-                payloadOffset = boxStart + 16;
-            }
-
-            if (!Number.isFinite(size) || size < 32 || boxStart + size > bytes.length) continue;
-
-            const version = bytes[payloadOffset];
-            let cursor = payloadOffset + 4;
-            cursor += 4;
-            const timescale = this.readMp4Uint32(bytes, cursor);
-            cursor += 4;
-            if (!timescale) continue;
-
-            let earliestPresentationTime;
-            let firstOffset;
-            if (version === 0) {
-                earliestPresentationTime = this.readMp4Uint32(bytes, cursor);
-                cursor += 4;
-                firstOffset = this.readMp4Uint32(bytes, cursor);
-                cursor += 4;
-            } else if (version === 1) {
-                earliestPresentationTime = this.readMp4Uint64(bytes, cursor);
-                cursor += 8;
-                firstOffset = this.readMp4Uint64(bytes, cursor);
-                cursor += 8;
-            } else {
-                continue;
-            }
-
-            cursor += 2;
-            if (cursor + 2 > boxStart + size) continue;
-            const referenceCount = (bytes[cursor] << 8) | bytes[cursor + 1];
-            cursor += 2;
-            let durationUnits = 0;
-            for (let i = 0; i < referenceCount; i++) {
-                if (cursor + 12 > boxStart + size) {
-                    throw new Error('Protected MP4 has a truncated SIDX');
-                }
-                const chunk = this.readMp4Uint32(bytes, cursor);
-                cursor += 4;
-                const referenceType = (chunk & 0x80000000) >>> 31;
-                const subsegmentDuration = this.readMp4Uint32(bytes, cursor);
-                cursor += 4;
-                cursor += 4;
-                if (referenceType === 1 || subsegmentDuration == null) {
-                    throw new Error('Protected MP4 uses unsupported hierarchical SIDX');
-                }
-                durationUnits += subsegmentDuration;
-            }
-
-            return {
-                start: boxStart,
-                end: boxStart + size - 1,
-                firstSegmentStart: boxStart + size + firstOffset,
-                durationSeconds: durationUnits / timescale,
-                earliestPresentationTime,
-                timescale,
-            };
-        }
-
-        return null;
-    }
-
-    async readInitialBytes(response, maxBytes) {
-        if (!response.body) {
-            const buffer = await response.arrayBuffer();
-            return buffer.slice(0, maxBytes);
-        }
-
-        const reader = response.body.getReader();
-        const chunks = [];
-        let totalBytes = 0;
-
-        try {
-            while (totalBytes < maxBytes) {
-                const { done, value } = await reader.read();
-                if (done || !value) break;
-
-                chunks.push(value);
-                totalBytes += value.byteLength;
-            }
-        } finally {
-            await reader.cancel().catch(() => {});
-        }
-
-        const output = new Uint8Array(Math.min(totalBytes, maxBytes));
-        let offset = 0;
-        for (const chunk of chunks) {
-            const slice = chunk.subarray(0, Math.min(chunk.byteLength, output.byteLength - offset));
-            output.set(slice, offset);
-            offset += slice.byteLength;
-            if (offset >= output.byteLength) break;
-        }
-
-        return output.buffer;
-    }
-
-    getLegacyTrackTitle(track) {
-        const title = String(track?.title || track?.name || '').trim();
-        const version = String(track?.version || '').trim();
-        return title && version ? `${title} (${version})` : title;
-    }
-
-    getLegacyTrackArtist(track) {
-        if (Array.isArray(track?.artists) && track.artists.length > 0) {
-            const artists = track.artists
-                .map((artist) => (typeof artist === 'string' ? artist : artist?.name || artist?.title))
-                .map((name) => String(name || '').trim())
-                .filter(Boolean);
-            if (artists.length > 0) return artists.join(', ');
-        }
-        if (typeof track?.artist === 'string') return track.artist.trim();
-        if (track?.artist?.name) return String(track.artist.name).trim();
-        return '';
-    }
-
-    getLegacyTrackAlbum(track) {
-        if (typeof track?.album === 'string') return track.album.trim();
-        return String(track?.album?.title || track?.album?.name || '').trim();
-    }
-
-    getLegacyTrackDuration(track) {
-        const duration = Number(track?.duration);
-        if (!Number.isFinite(duration) || duration <= 0) return null;
-        return duration > 10000 ? duration / 1000 : duration;
-    }
-
-    buildUnifiedPlaybackLookupParams(track, quality, options = {}) {
-        const title = this.getLegacyTrackTitle(track);
-        if (!title) {
-            throw new Error('Unified Playback lookup requires a track title');
-        }
-
-        const params = new URLSearchParams({ track: title });
-        const artist = this.getLegacyTrackArtist(track);
-        const album = this.getLegacyTrackAlbum(track);
-        const isrc = String(track?.isrc || '')
-            .trim()
-            .toUpperCase();
-        const duration = this.getLegacyTrackDuration(track);
-        const intent = options.intent || 'stream';
-
-        if (artist) params.set('artist', artist);
-        if (album) params.set('album', album);
-        if (isrc) params.set('isrc', isrc);
-        if (duration) params.set('duration', String(Math.round(duration)));
-        if (intent) params.set('intent', intent);
-
-        const canonicalQuality = normalizeQualityToken(quality) || quality;
-        if (canonicalQuality && canonicalQuality !== 'auto' && canonicalQuality !== 'ADAPTIVE') {
-            params.set('quality', canonicalQuality);
-        } else {
-            params.set('quality', 'HI_RES_LOSSLESS');
-        }
-
-        return params;
-    }
-
-    async fetchUnifiedPlaybackEnvelope(track, quality, options = {}) {
-        if (!unifiedPlaybackSettings?.isEnabled() || this.isUnifiedPlaybackRateLimited()) {
-            return null;
-        }
-
-        const apiBaseUrl = unifiedPlaybackSettings.getApiBaseUrl().replace(/\/+$/, '');
-        const apiToken = unifiedPlaybackSettings.getApiToken().trim();
-        if (!apiToken) return null;
-
-        const isDefaultKey = unifiedPlaybackSettings?.isDefaultApiToken
-            ? unifiedPlaybackSettings.isDefaultApiToken(apiToken)
-            : apiToken === unifiedPlaybackSettings?.DEFAULT_API_TOKEN;
-
-        const params = this.buildUnifiedPlaybackLookupParams(track, quality, options);
-        const requestKey = `${apiBaseUrl}\n${apiToken}\n${params.toString()}`;
-        const pendingRequest = this.unifiedPlaybackRequests.get(requestKey);
-        if (pendingRequest) return pendingRequest;
-
-        // Coalesce only overlapping identical lookups. The entry is removed as
-        // soon as it settles because playback resources can contain one-use URLs.
-        const request = (async () => {
-            for (let attempt = 0; attempt < 2; attempt++) {
-                let turnstileJwt = null;
-                if (isDefaultKey || attempt > 0) {
-                    turnstileJwt = await this.getUnifiedTurnstileJwt({ forceRefresh: attempt > 0 }).catch(() => null);
-                    if (!turnstileJwt) return null;
-                } else {
-                    turnstileJwt = this.getCachedUnifiedTurnstileJwt();
-                }
-
-                const headers = {
-                    Accept: 'application/json',
-                    Authorization: `Bearer ${apiToken}`,
-                };
-                if (turnstileJwt) {
-                    headers['X-Turnstile-JWT'] = turnstileJwt;
-                }
-
-                const response = await this.fetchWithTimeout(
-                    `${apiBaseUrl}/api/v2/track/?${params.toString()}`,
-                    {
-                        headers,
-                        cache: 'no-store',
-                    },
-                    20000
-                );
-
-                let envelope = null;
-                try {
-                    envelope = await response.json();
-                } catch {}
-
-                const failureKey = String(track?.id || 'unknown');
-                const rememberFailure = (reason) => {
-                    this.unifiedPlaybackFailures.set(failureKey, {
-                        reason,
-                        status: response.status,
-                        statusText: response.statusText,
-                        response: envelope,
-                    });
-                    if (this.unifiedPlaybackFailures.size > 20) {
-                        this.unifiedPlaybackFailures.delete(this.unifiedPlaybackFailures.keys().next().value);
-                    }
-                };
-
-                if ((response.status === 401 || response.status === 428) && attempt === 0) {
-                    this.clearUnifiedTurnstileJwt();
-                    continue;
-                }
-                if (response.status === 429) {
-                    rememberFailure('rate limited');
-                    this.setUnifiedPlaybackRateLimited(response);
-                    return null;
-                }
-                if (response.status === 404 || response.status === 502) {
-                    rememberFailure('track could not be resolved');
-                    console.warn('Unified Playback could not resolve the track:', envelope?.sources || envelope);
-                    return null;
-                }
-                if (response.status === 401 || response.status === 403 || response.status === 428) {
-                    rememberFailure('authorization failed');
-                    throw new Error(`Unified Playback API authorization failed: ${response.status}`);
-                }
-                if (!response.ok) {
-                    rememberFailure('request failed');
-                    throw new Error(`Unified Playback API failed: ${response.status}`);
-                }
-
-                const schemaMajor = String(envelope?.schema_version || '').split('.')[0];
-                if (schemaMajor !== '1' && schemaMajor !== '2') {
-                    rememberFailure('unsupported schema version');
-                    throw new Error(
-                        `Unsupported Unified Playback schema version: ${envelope?.schema_version || 'missing'}`
-                    );
-                }
-                if (!Array.isArray(envelope.playback) || envelope.playback.length === 0) {
-                    rememberFailure('response contained no playable resources');
-                    console.warn(
-                        'Unified Playback response contained no playable resources:',
-                        envelope?.sources || envelope
-                    );
-                    return null;
-                }
-                this.unifiedPlaybackFailures.delete(failureKey);
-                return envelope;
-            }
-            return null;
-        })();
-
-        this.unifiedPlaybackRequests.set(requestKey, request);
-        try {
-            return await request;
-        } finally {
-            if (this.unifiedPlaybackRequests.get(requestKey) === request) {
-                this.unifiedPlaybackRequests.delete(requestKey);
-            }
-        }
-    }
-
-    getUnifiedPlaybackResource(envelope) {
-        if (!Array.isArray(envelope?.playback)) return null;
-        return envelope.playback.find(
-            (resource) =>
-                resource &&
-                typeof resource.url === 'string' &&
-                resource.url &&
-                (resource.kind === 'audio' || resource.kind === 'manifest') &&
-                (resource.delivery === 'direct' || resource.delivery === 'dash' || resource.delivery === 'hls')
-        );
-    }
-
-    getUnifiedPlaybackCodec(resource) {
-        const source = String(resource?.source || '').toLowerCase();
-        const quality = String(resource?.quality || '').toUpperCase();
-        if (quality.startsWith('DOLBY_ATMOS_AC4_')) return 'ac4';
-        if (quality.startsWith('DOLBY_ATMOS_EAC3_') || quality === 'DOLBY_ATMOS') return 'eac3-joc';
-        if (source === 'legacy' && /^(UHD|HD|HI_RES_LOSSLESS|LOSSLESS)(_|$)/.test(quality)) return 'flac';
-        if (source === 'legacy' && /^(SD|HIGH|LOW)(_|$)/.test(quality)) return 'opus';
-        return resource?.codec?.toLowerCase() || null;
-    }
-
-    getUnifiedPlaybackQualityInfo(resource) {
-        const sampleRate = Number(
-            resource?.sample_rate_hz ?? resource?.sampleRateHz ?? resource?.sample_rate ?? resource?.sampleRate
-        );
-        const bitDepth = Number(resource?.bit_depth ?? resource?.bitDepth);
-        const explicitBitrateKbps = Number(resource?.bitrate_kbps ?? resource?.bitrateKbps);
-        const bandwidth = Number(resource?.bandwidth ?? resource?.bitrate);
-        const channels = Number(resource?.channels);
-
-        return {
-            codec: this.getUnifiedPlaybackCodec(resource),
-            bandwidth: bandwidth || (explicitBitrateKbps ? explicitBitrateKbps * 1000 : null),
-            bitrateKbps: explicitBitrateKbps || (bandwidth ? Math.round(bandwidth / 1000) : null),
-            sampleRate: sampleRate || null,
-            bitDepth: bitDepth || null,
-            channels: channels || null,
-            channelLayout: resource?.channel_layout ?? resource?.channelLayout ?? null,
-        };
-    }
-
-    getUnifiedPlaybackKeyId(resource) {
-        return (
-            resource?.encryption?.key_id ||
-            resource?.encryption?.keyId ||
-            resource?.encryption?.key?.id ||
-            resource?.key_id ||
-            resource?.keyId ||
-            null
-        );
-    }
-
-    getUnifiedPlaybackReplayGain(resource) {
-        const rg = resource?.replay_gain || resource?.replayGain || null;
-        const trackGain = rg?.track_gain_db ?? rg?.trackGainDb ?? resource?.track_gain_db ?? resource?.trackGainDb ?? 0;
-        const trackPeak = rg?.track_peak ?? rg?.trackPeak ?? resource?.track_peak ?? resource?.trackPeak ?? 1;
-        const albumGain = rg?.album_gain_db ?? rg?.albumGainDb ?? resource?.album_gain_db ?? resource?.albumGainDb ?? 0;
-        const albumPeak = rg?.album_peak ?? rg?.albumPeak ?? resource?.album_peak ?? resource?.albumPeak ?? 1;
-        const programLoudness = rg?.program_loudness_lufs ?? resource?.program_loudness_lufs ?? null;
-        const anchorLoudness = rg?.anchor_loudness_lufs ?? resource?.anchor_loudness_lufs ?? null;
-        const truePeak = rg?.true_peak_db ?? resource?.true_peak_db ?? null;
-
-        return {
-            trackReplayGain: typeof trackGain === 'number' ? trackGain : parseFloat(trackGain) || 0,
-            trackPeakAmplitude: typeof trackPeak === 'number' ? trackPeak : parseFloat(trackPeak) || 1,
-            albumReplayGain: typeof albumGain === 'number' ? albumGain : parseFloat(albumGain) || 0,
-            albumPeakAmplitude: typeof albumPeak === 'number' ? albumPeak : parseFloat(albumPeak) || 1,
-            programLoudnessLufs:
-                typeof programLoudness === 'number' ? programLoudness : parseFloat(programLoudness) || null,
-            anchorLoudnessLufs:
-                typeof anchorLoudness === 'number' ? anchorLoudness : parseFloat(anchorLoudness) || null,
-            truePeakDb: typeof truePeak === 'number' ? truePeak : parseFloat(truePeak) || null,
-        };
-    }
-
-    async getUnifiedPlaybackStreamUrl(tidalTrackId, quality = 'LOSSLESS', options = {}) {
-        let track = null;
-        let envelope = null;
-        try {
-            track =
-                options.track ||
-                (tidalTrackId && !String(tidalTrackId).startsWith('apple:')
-                    ? await this.getTrackMetadata(tidalTrackId).catch(() => null)
-                    : null);
-            if (!track) return null;
-
-            const intent = options.intent || 'stream';
-            const canonicalQuality = normalizeQualityToken(quality) || quality || 'HI_RES_LOSSLESS';
-            envelope = await this.fetchUnifiedPlaybackEnvelope(track, canonicalQuality, { ...options, intent });
-            if (!envelope) return null;
-
-            const resource = this.getUnifiedPlaybackResource(envelope);
-            if (!resource) {
-                throw new Error('Unified Playback response contained no supported playback resource');
-            }
-
-            const selectedSource = String(resource.source || envelope.selected_source || '').toLowerCase();
-            if (!['legacy', 'tidal', 'mono', 'monochrome'].includes(selectedSource)) {
-                throw new Error(`Unified Playback selected an unsupported source: ${selectedSource || 'unknown'}`);
-            }
-
-            let provider = selectedSource;
-            if (selectedSource === 'mono') provider = 'monochrome';
-            else if (selectedSource === 'legacy') provider = 'legacy';
-            else if (selectedSource === 'tidal') provider = 'tidal';
-
-            const isManifest =
-                resource.kind === 'manifest' ||
-                resource.delivery === 'dash' ||
-                resource.delivery === 'hls' ||
-                (resource.mime_type &&
-                    (resource.mime_type.includes('dash') || resource.mime_type.includes('mpegurl'))) ||
-                (typeof resource.url === 'string' &&
-                    (resource.url.includes('.mpd') ||
-                        resource.url.includes('.m3u8') ||
-                        resource.url.startsWith('data:application/dash+xml')));
-
-            const sourceUrl = resource.url;
-            const qualityInfo = this.getUnifiedPlaybackQualityInfo(resource);
-            const deliveredQuality = resource.quality || envelope.quality_requested || canonicalQuality || quality;
-            const normalizedQuality = normalizeQualityToken(deliveredQuality) || deliveredQuality;
-            const baseResult = {
-                sourceUrl,
-                provider,
-                quality: normalizedQuality,
-                qualityRequested: envelope.quality_requested || canonicalQuality,
-                qualityDisplay:
-                    provider === 'legacy'
-                        ? this.getLegacyQualityDisplay({ quality_selected: normalizedQuality }, qualityInfo)
-                        : provider === 'monochrome'
-                          ? normalizedQuality === 'LOSSLESS'
-                              ? 'FLAC'
-                              : normalizedQuality
-                          : normalizedQuality,
-                keyId: this.getUnifiedPlaybackKeyId(resource),
-                codec: qualityInfo.codec || resource.codec || null,
-                bitDepth: qualityInfo.bitDepth,
-                sampleRate: qualityInfo.sampleRate,
-                sampleRateHz: qualityInfo.sampleRate,
-                bitrateKbps: qualityInfo.bitrateKbps,
-                bandwidth: qualityInfo.bandwidth,
-                channels: qualityInfo.channels,
-                channelLayout: qualityInfo.channelLayout,
-                container: resource.container || null,
-                lossless: resource.lossless ?? null,
-                mediaMimeType: resource.mime_type || (provider === 'monochrome' ? 'audio/flac' : 'audio/mp4'),
-                trackId: envelope.track?.id || null,
-                recordingId: resource.id || null,
-                requestId: envelope.request_id || null,
-                intent: envelope.intent || intent,
-                rgInfo: this.getUnifiedPlaybackReplayGain(resource),
-                waveform: envelope.waveform || resource.waveform || null,
-            };
-
-            if (selectedSource === 'mono' || selectedSource === 'monochrome') {
-                return {
-                    ...baseResult,
-                    url: sourceUrl,
-                    playbackType: isManifest ? 'dash' : 'direct',
-                    mimeType: resource.mime_type || (isManifest ? 'application/dash+xml' : 'audio/flac'),
-                };
-            }
-
-            if (isManifest) {
-                const isHls =
-                    resource.delivery === 'hls' ||
-                    resource.kind === 'hls' ||
-                    (resource.mime_type &&
-                        (resource.mime_type.includes('mpegurl') || resource.mime_type.includes('m3u8'))) ||
-                    (typeof sourceUrl === 'string' && sourceUrl.includes('.m3u8'));
-
-                return {
-                    ...baseResult,
-                    url: sourceUrl,
-                    playbackType: isHls ? 'hls' : 'dash',
-                    mimeType: resource.mime_type || (isHls ? 'application/vnd.apple.mpegurl' : 'application/dash+xml'),
-                };
-            }
-
-            return {
-                ...baseResult,
-                url: sourceUrl,
-                playbackType: 'direct',
-                mimeType: resource.mime_type || 'audio/mp4',
-            };
-        } catch (error) {
-            const failureKey = String(track?.id || tidalTrackId || 'unknown');
-            const previousFailure = this.unifiedPlaybackFailures.get(failureKey);
-            this.unifiedPlaybackFailures.set(failureKey, {
-                ...previousFailure,
-                reason: error?.message || String(error),
-                response: previousFailure?.response || envelope,
-            });
-            console.warn(`Unified Playback failed for track ${tidalTrackId}:`, error);
-            return null;
-        }
-    }
-
     async getStreamUrl(id, quality = 'LOSSLESS', options = {}) {
         const cacheKey = `stream_info_${id}_${quality}`;
+        if (!devModeSettings.isEnabled()) await ensurePlaybackSession();
 
-        if (this.streamCache.has(cacheKey)) {
-            return this.streamCache.get(cacheKey);
+        if (!options?.attempt && this.streamCache.has(cacheKey)) {
+            const cached = this.streamCache.get(cacheKey);
+            return cached?.url ? { ...cached, url: withPlaybackSession(cached.url) } : cached;
         }
 
         if (devModeSettings.isEnabled()) {
@@ -2926,24 +1711,10 @@ export class LosslessAPI {
             return result;
         }
 
-        const inputTrack = options?.track || null;
-        const isApple = inputTrack?.provider === 'apple' || String(id || '').startsWith('apple:');
-        const track = inputTrack || (id && !isApple ? await this.getTrackMetadata(id).catch(() => null) : null);
-
-        const tracksResult = await this.getTracksServerStreamUrl(id, track, quality);
-        if (tracksResult) {
-            this.streamCache.set(cacheKey, tracksResult);
-            return tracksResult;
-        }
-
-        const fallbackResult = await this.getForkFallbackStreamUrl(id, track, quality);
-        if (fallbackResult) {
-            this.streamCache.set(cacheKey, fallbackResult);
-            return fallbackResult;
-        }
-
-        notifyAudioSourceMissing();
-        throw new Error(`Could not resolve stream URL for track ID: ${id}`);
+        const track = options?.track || (id ? await this.getTrackMetadata(id).catch(() => null) : null);
+        const cid = await resolveCatalogId(id, track, tracksStreamerAPI, quality);
+        if (!cid) throw new Error(`Could not resolve stream URL for track ID: ${id}`);
+        return listenStream(cid, quality, { track, attempt: options?.attempt || 0 });
     }
 
     async getVideoStreamUrl(id) {
@@ -2987,22 +1758,19 @@ export class LosslessAPI {
             throw new Error(`Could not resolve video stream URL for ID: ${id}`);
         }
 
-        if (!(lookup instanceof TidalResponse)) {
-            this.streamCache.set(cacheKey, streamUrl);
-        }
+        this.streamCache.set(cacheKey, streamUrl);
         return streamUrl;
     }
 
-    async enrichTrack(input, { downloadQuality = 'HI_RES_LOSSLESS' }) {
+    async enrichTrack(input, { downloadQuality = 'LOSSLESS' }) {
         downloadQuality = normalizeQualityToken(downloadQuality) || downloadQuality;
 
         const id = input?.id || input;
         const inputTrack = typeof input === 'object' ? input : null;
-        const isApple = inputTrack?.provider === 'apple' || String(id || '').startsWith('apple:');
-        const metadataTrack = id && !isApple ? await this.getTrackMetadata(id).catch(() => null) : null;
+        const metadataTrack = id && !isSourceId(id) ? await this.getTrackMetadata(id).catch(() => null) : null;
         const track = metadataTrack
             ? this.prepareTrack({ ...(inputTrack || {}), ...metadataTrack })
-            : inputTrack?.isrc || isApple
+            : inputTrack?.isrc || inputTrack?.title
               ? inputTrack
               : await this.getTrackMetadata(id);
         const isVideo = track?.type?.toLowerCase().includes('video');
@@ -3016,41 +1784,54 @@ export class LosslessAPI {
         let externalMimeType = null;
         let externalMediaMimeType = null;
         let externalSourceUrl = null;
+        let pick = null;
 
         if (isVideo) {
             lookup = await this.getVideo(id);
         } else {
-            const streamResult =
-                (await this.getTracksServerStreamUrl(id, track, cleanQuality)) ||
-                (await this.getForkFallbackStreamUrl(id, track, cleanQuality));
+            // Fork: tracks from label pages only exist on Qobuz.
+            let streamResult = isQobuzId(id) ? await getQobuzStream(this.settings, track, cleanQuality) : null;
+            if (isQobuzId(id) && !streamResult) throw new Error(`Could not stream Qobuz track ${id}`);
+            try {
+                const cid = await resolveCatalogId(id, track, tracksStreamerAPI, cleanQuality);
+                if (cid && !streamResult) streamResult = listenStream(cid, cleanQuality, { track });
+            } catch (error) {
+                console.debug('source picker failed during download enrichment:', error);
+            }
+
+            if (!streamResult?.url) {
+                try {
+                    streamResult = await tracksStreamerAPI.resolveTrackStream(id, cleanQuality, { track });
+                } catch (error) {
+                    console.debug('tracks.monochrome.st lookup failed during download enrichment:', error);
+                }
+            }
+
+            if (!streamResult?.url) {
+                const cleanId = String(id).replace(/^(?:tracks|mono):(?:track:)?/, '');
+                streamResult = tracksStreamerAPI.getStreamUrl(cleanId, cleanQuality, { track });
+            }
 
             if (streamResult?.url) {
+                if (streamResult.listenId) pick = streamResult;
                 externalStreamUrl = streamResult.url;
                 externalRgInfo = streamResult.rgInfo;
                 externalStreamType = streamResult.playbackType || 'direct';
                 externalProvider = streamResult.provider || 'monochrome';
-                externalMimeType = streamResult.mimeType || null;
+                externalMimeType = streamResult.mimeType || 'audio/flac';
                 externalMediaMimeType = streamResult.mediaMimeType || externalMimeType;
                 externalSourceUrl = streamResult.sourceUrl || externalStreamUrl;
                 lookup = {
                     info: {
                         audioQuality: cleanQuality,
-                        trackReplayGain: externalRgInfo?.trackReplayGain ?? 0,
-                        trackPeakAmplitude: externalRgInfo?.trackPeakAmplitude ?? 1,
-                        albumReplayGain: externalRgInfo?.albumReplayGain ?? 0,
-                        albumPeakAmplitude: externalRgInfo?.albumPeakAmplitude ?? 1,
+                        trackReplayGain: 0,
+                        trackPeakAmplitude: 1,
+                        albumReplayGain: 0,
+                        albumPeakAmplitude: 1,
                     },
                 };
             } else {
                 throw new Error(`Could not resolve audio stream for track ID: ${id}`);
-            }
-        }
-
-        if (!lookup) {
-            if (isVideo) {
-                lookup = await this.getVideo(id);
-            } else {
-                lookup = new PlaybackInfo(await this.getTrack(id, cleanQuality));
             }
         }
 
@@ -3066,12 +1847,17 @@ export class LosslessAPI {
             });
         }
 
-        if (track.album?.id && (track.album?.totalDiscs == null || track.album?.numberOfTracksOnDisc == null)) {
+        if (
+            track.album?.id &&
+            !isSourceId(track.album.id) &&
+            (track.album?.totalDiscs == null || track.album?.numberOfTracksOnDisc == null || !track.album?.cover)
+        ) {
             try {
                 const albumData = await this.getAlbum(track.album.id);
                 enrichedTrack.album = new EnrichedAlbum({
                     ...albumData.album,
                     ...enrichedTrack.album,
+                    cover: enrichedTrack.album?.cover || albumData.album?.cover,
                 });
 
                 if (albumData.tracks?.length > 0) {
@@ -3102,6 +1888,7 @@ export class LosslessAPI {
 
         const finalEnriched = new EnrichedTrack(enrichedTrack);
         const result = { lookup, enrichedTrack: finalEnriched, isVideo, downloadQuality: cleanQuality };
+        if (pick) result.pick = pick;
         if (externalStreamUrl) {
             result.externalStreamUrl = externalStreamUrl;
             result.externalStreamType = externalStreamType;
@@ -3116,44 +1903,16 @@ export class LosslessAPI {
         return result;
     }
 
-    /**
-     * Downloads a track or video from TIDAL in the specified quality.
-     *
-     * Handles multiple stream types (DASH, HLS, and direct HTTP), applies post-processing
-     * for audio tracks, adds metadata, and optionally triggers a browser download.
-     *
-     * @async
-     * @param {string} id - The TIDAL track or video ID
-     * @param {string} [quality='HI_RES_LOSSLESS'] - The desired audio quality (e.g., 'HI_RES_LOSSLESS', 'LOSSLESS', 'HIGH', 'NORMAL').
-     *                                               Custom FFMPEG formats are transcoded from LOSSLESS.
-     * @param {string} filename - The filename to save the downloaded content as
-     * @param {Object} [options={}] - Additional download options
-     * @param {Function} [options.onProgress] - Callback function for progress updates with signature:
-     *                                          `(progressEvent) => void`
-     * @param {Object} [options.track] - Track metadata object to attach to the audio file
-     * @param {Object} [options.enriched] - A result from enrichTrack for this download operation
-     * @param {boolean} [options.calculateDashBytes=true] - Whether to calculate total bytes for DASH streams
-     * @param {AbortSignal} [options.signal] - AbortSignal to cancel the download
-     * @param {boolean} [options.triggerDownload=true] - Whether to trigger browser download after completion
-     *
-     * @returns {Promise<Blob>} The downloaded content as a Blob object
-     *
-     * @throws {Error} If stream URL cannot be resolved, manifest is missing, or download fails
-     * @throws {AbortError} If the download is aborted via the signal
-     * @throws {FfmpegError} If audio transcoding fails
-     */
-    async downloadTrack(id, quality = 'HI_RES_LOSSLESS', filename, options = {}) {
-        // Load ffmpeg in the background.
+    async downloadTrack(id, quality = 'LOSSLESS', filename, options = {}) {
         loadFfmpeg().catch(console.error);
         const metadataModule = await import('./metadata.js');
         const { prefetchMetadataObjects, addMetadataToAudio } = metadataModule;
 
-        const { onProgress, track: inputTrack, calculateDashBytes = true } = options;
+        const { onProgress, track: inputTrack } = options;
 
         let prefetchPromises = null;
 
         try {
-            // Custom FFMPEG formats are not native TIDAL qualities; download LOSSLESS and transcode
             quality = normalizeQualityToken(quality) || quality;
             let downloadQuality = isCustomFormat(quality) ? 'LOSSLESS' : quality;
 
@@ -3166,7 +1925,7 @@ export class LosslessAPI {
             const { lookup, enrichedTrack, isVideo } = enriched;
 
             let streamUrl = enriched.externalStreamUrl || null;
-            let postProcessingQuality = lookup.info?.audioQuality ?? null;
+            const postProcessingQuality = lookup.info?.audioQuality ?? null;
             let blob;
 
             if (streamUrl) {
@@ -3203,121 +1962,103 @@ export class LosslessAPI {
                         throw new Error('Could not resolve manifest');
                     }
 
-                    if (preferDolbyAtmosSettings.isEnabled() && enrichedTrack.audioModes?.includes('DOLBY_ATMOS')) {
-                        try {
-                            const stream = await this.getStreamUrl(id, 'DOLBY_ATMOS_EAC3_HIGH');
-                            const manifestRes = await fetch(stream.url, { signal: options.signal });
-                            const manifestText = await manifestRes.text();
-                            streamUrl = this.extractStreamUrlFromManifest(btoa(manifestText));
-
-                            if (streamUrl) {
-                                postProcessingQuality = 'DOLBY_ATMOS_EAC3_HIGH';
-                            }
-                        } catch (err) {
-                            console.error('Failed to extract Dolby Atmos stream URL:', err);
-                        }
-                    }
-
+                    streamUrl = this.extractStreamUrlFromManifest(manifest);
                     if (!streamUrl) {
-                        streamUrl = this.extractStreamUrlFromManifest(manifest);
-                        if (!streamUrl) {
-                            throw new Error('Could not resolve stream URL');
-                        }
+                        throw new Error('Could not resolve stream URL');
                     }
                 }
             }
 
-            if (
-                streamUrl.startsWith('blob:') ||
-                streamUrl.startsWith('data:') ||
-                enriched.externalStreamType?.includes('dash') ||
-                streamUrl.includes('.mpd')
-            ) {
-                try {
-                    const downloader = new DashDownloader();
-                    blob = await downloader.downloadDashStream(getProxyUrl(streamUrl), {
-                        signal: options.signal,
-                        onProgress,
-                        calculateDashBytes: calculateDashBytes ?? true,
-                    });
-                } catch (dashError) {
-                    console.error('DASH download failed:', dashError);
-                    if (isVideo) throw dashError;
-
-                    // Fallback to LOSSLESS if DASH fails, but not if we're already downloading LOSSLESS
-                    if (downloadQuality !== 'LOSSLESS' && !isAtmosQuality(downloadQuality)) {
-                        console.warn('Falling back to LOSSLESS (16-bit) download.');
-                        return this.downloadTrack(id, 'LOSSLESS', filename, {
-                            ...options,
-                            // The previous resolution belongs to a different strict
-                            // quality and may contain a one-use playback URL.
-                            track: options.track?.enrichedTrack || options.track,
-                            enriched: undefined,
-                        });
-                    }
-                    throw dashError;
-                }
-            } else if (streamUrl.includes('.m3u8') || streamUrl.includes('application/vnd.apple.mpegurl')) {
-                try {
-                    const downloader = new HlsDownloader();
-                    blob = await downloader.downloadHlsStream(getProxyUrl(streamUrl), {
-                        signal: options.signal,
-                        onProgress,
-                    });
-                } catch (hlsError) {
-                    console.error('HLS download failed:', hlsError);
-                    throw hlsError;
-                }
-            } else {
-                // Try HEAD first to get Content-Length when GET uses chunked encoding (fixes #278)
+            {
                 let headContentLength = null;
-                // Monochrome playback URLs may be single-use, so the download GET must be the first request.
                 if (enriched.externalProvider !== 'monochrome') {
                     try {
                         const headResponse = await fetch(streamUrl, {
                             method: 'HEAD',
                             cache: 'no-store',
-                            signal: options.signal,
+                            signal: options.signal
+                                ? AbortSignal.any([options.signal, AbortSignal.timeout(10000)])
+                                : AbortSignal.timeout(10000),
                         });
                         if (headResponse.ok) {
                             const cl = headResponse.headers.get('Content-Length');
                             if (cl) headContentLength = parseInt(cl, 10);
                         }
-                    } catch (_) {
-                        /* ignore HEAD failure; proceed with GET */
-                    }
+                    } catch (_) {}
                 }
 
-                const response = await fetch(getProxyUrl(streamUrl), {
-                    cache: 'no-store',
-                    signal: options.signal,
-                });
-
-                if (!response.ok) {
-                    throw new Error(`Fetch failed: ${response.status}`);
-                }
-
-                const contentLengthHeader = response.headers.get('Content-Length');
-                const totalBytes = resolveDownloadTotalBytes(contentLengthHeader, headContentLength);
-
-                let receivedBytes = 0;
-
-                if (response.body) {
-                    const chunks = [];
-
-                    for await (const chunk of readableStreamIterator(response.body)) {
-                        chunks.push(chunk);
-                        receivedBytes += chunk.byteLength;
-
-                        onProgress?.(new DownloadProgress(receivedBytes, totalBytes || undefined));
+                const pick = enriched.pick || null;
+                const defaultMime = isVideo ? 'video/mp4' : 'audio/flac';
+                const read = async (response, info = null) => {
+                    const totalBytes = resolveDownloadTotalBytes(
+                        response.headers.get('Content-Length'),
+                        headContentLength
+                    );
+                    if (!response.body) {
+                        onProgress?.(new DownloadProgress(0, undefined));
+                        const whole = await response.blob();
+                        onProgress?.(new DownloadProgress(whole.size, whole.size));
+                        return whole;
                     }
+                    if (info && options.hedge) {
+                        const won = await readHedged(response, {
+                            signal: options.signal,
+                            totalBytes,
+                            onProgress,
+                            openAlternate: (signal) => fetchAlternate(info, { signal }),
+                        });
+                        if (won.response !== response) console.log('[download] switched to a faster source');
+                        return new Blob(won.chunks, { type: won.response.headers.get('Content-Type') || defaultMime });
+                    }
+                    const chunks = await readBodyWithWatchdog(response.body, {
+                        signal: options.signal,
+                        totalBytes,
+                        onProgress,
+                    });
+                    return new Blob(chunks, { type: response.headers.get('Content-Type') || defaultMime });
+                };
 
-                    const defaultMime = isVideo ? 'video/mp4' : 'audio/flac';
-                    blob = new Blob(chunks, { type: response.headers.get('Content-Type') || defaultMime });
+                if (pick) {
+                    let from = 0;
+                    let failed = null;
+                    let lastError = null;
+                    for (let round = 0; round < DOWNLOAD_SOURCE_ROUNDS && !blob; round++) {
+                        let response;
+                        let info;
+                        try {
+                            ({ response, info } = await fetchListen(pick.listenId, downloadQuality, {
+                                track: enrichedTrack,
+                                signal: options.signal,
+                                from,
+                                failed,
+                                timeoutMs: DOWNLOAD_HEADERS_TIMEOUT_MS,
+                            }));
+                        } catch (err) {
+                            if (options.signal?.aborted) throw err;
+                            // Fork: every main source failed, so try Qobuz before giving up.
+                            const qobuz = await getQobuzStream(this.settings, enrichedTrack, downloadQuality);
+                            if (!qobuz) throw lastError || err;
+                            response = await fetch(qobuz.url, { cache: 'no-store', signal: options.signal });
+                            if (!response.ok) throw lastError || err;
+                            blob = await read(response);
+                            break;
+                        }
+                        try {
+                            blob = await read(response, info);
+                        } catch (err) {
+                            if (options.signal?.aborted) throw err;
+                            console.warn(`[download] ${info.source || 'source'} failed mid-stream, trying next`, err);
+                            lastError = err;
+                            const alternateFailed = err?.failedLane === 'alternate';
+                            failed = (alternateFailed ? err.alternateSource : info.source) || null;
+                            if (!alternateFailed) from = info.attempt + 1;
+                        }
+                    }
+                    if (!blob) throw lastError || new Error('Download failed');
                 } else {
-                    onProgress?.(new DownloadProgress(0, undefined));
-                    blob = await response.blob();
-                    onProgress?.(new DownloadProgress(blob.size, blob.size));
+                    const response = await fetch(getProxyUrl(streamUrl), { cache: 'no-store', signal: options.signal });
+                    if (!response.ok) throw new Error(`Fetch failed: ${response.status}`);
+                    blob = await read(response);
                 }
             }
 
@@ -3325,7 +2066,6 @@ export class LosslessAPI {
                 blob = await applyAudioPostProcessing(blob, quality, onProgress, options.signal, postProcessingQuality);
             }
 
-            // Add metadata if track information is provided
             if (enrichedTrack) {
                 onProgress?.({
                     stage: 'processing',
@@ -3356,11 +2096,9 @@ export class LosslessAPI {
             }
 
             if (options.triggerDownload ?? true) {
-                // Detect actual format and fix filename extension if needed
                 const detectedExtension = await getExtensionFromBlob(blob);
                 let finalFilename = filename;
 
-                // Replace extension if it doesn't match detected format
                 const currentExtension = filename.split('.').pop()?.toLowerCase();
                 if (currentExtension && currentExtension !== detectedExtension) {
                     finalFilename = filename.replace(/\.[^.]+$/, `.${detectedExtension}`);
@@ -3384,58 +2122,18 @@ export class LosslessAPI {
             if (error.message === RATE_LIMIT_ERROR_MESSAGE) {
                 throw error;
             }
-
-            console.warn('Download via proxy instances failed, trying v2 manifest fallback:', error);
-
-            // Fallback: use TIDAL v2 OpenAPI trackManifests directly (app token, no proxy needed)
-            try {
-                const manifestResponse = await HiFiClient.instance.getTrackManifest(
-                    Number(id),
-                    { usage: 'DOWNLOAD', formats: ['FLAC_HIRES', 'FLAC', 'AACLC', 'HEAACV1'] },
-                    options.signal
-                );
-                const manifestData = await manifestResponse.json();
-                const manifestUri = manifestData?.data?.data?.attributes?.uri;
-
-                if (!manifestUri) throw new Error('No manifest URI in v2 response');
-
-                const downloader = new DashDownloader();
-                const blob = await downloader.downloadDashStream(getProxyUrl(manifestUri), {
-                    signal: options.signal,
-                    onProgress: options.onProgress,
-                    calculateDashBytes: options.calculateDashBytes ?? true,
-                });
-
-                if (options.triggerDownload ?? true) {
-                    const detectedExtension = await getExtensionFromBlob(blob);
-                    const ext = filename?.split('.').pop()?.toLowerCase();
-                    const finalFilename =
-                        ext && ext !== detectedExtension
-                            ? filename.replace(/\.[^.]+$/, `.${detectedExtension}`)
-                            : filename;
-                    triggerDownload(blob, finalFilename);
-                }
-
-                return blob;
-            } catch (fallbackError) {
-                console.error('v2 manifest fallback also failed:', fallbackError);
+            if (error.code === 'DOWNLOAD_STALLED' || error.code === 'DOWNLOAD_TRUNCATED') {
+                throw new Error('Download stalled on every available source. Try again later.');
             }
-
             throw new Error('Download failed. The stream may require a proxy.');
         }
     }
 
     getCoverUrl(id, size = '320') {
-        if (!id) {
-            return 'images/monochrome_logo.svg';
-        }
-
         if (typeof id === 'string' && (id.startsWith('http') || id.startsWith('blob:') || id.startsWith('assets/'))) {
             return id;
         }
-
-        const formattedId = String(id).replace(/-/g, '/');
-        return `https://resources.tidal.com/images/${formattedId}/${size}x${size}.jpg`;
+        return isLegacyCover(id) ? legacyCoverUrl(id, size) : COVER_PLACEHOLDER;
     }
 
     getCoverSrcset(id) {
@@ -3446,59 +2144,14 @@ export class LosslessAPI {
             return '';
         }
 
-        const formattedId = String(id).replace(/-/g, '/');
-        const baseUrl = `https://resources.tidal.com/images/${formattedId}`;
-        return `${baseUrl}/160x160.jpg 160w, ${baseUrl}/320x320.jpg 320w, ${baseUrl}/640x640.jpg 640w`;
-    }
-
-    async enrichArtistsWithPicture(artists, maxRequests = 10) {
-        if (!Array.isArray(artists) || artists.length === 0) return artists;
-
-        const idsToFetch = [];
-        for (const artist of artists) {
-            if (!artist?.picture && artist?.id && !idsToFetch.includes(artist.id)) {
-                idsToFetch.push(artist.id);
-            }
-        }
-
-        if (idsToFetch.length === 0) return artists;
-
-        const limitedIds = idsToFetch.slice(0, maxRequests);
-
-        const pictureMap = new Map();
-        const chunkSize = 5;
-        for (let i = 0; i < limitedIds.length; i += chunkSize) {
-            const chunk = limitedIds.slice(i, i + chunkSize);
-            const results = await Promise.allSettled(chunk.map((id) => this.getArtist(id, { lightweight: true })));
-            for (let j = 0; j < results.length; j++) {
-                const r = results[j];
-                if (r.status === 'fulfilled' && r.value?.picture) {
-                    pictureMap.set(chunk[j], r.value.picture);
-                }
-            }
-        }
-
-        if (pictureMap.size === 0) return artists;
-
-        return artists.map((artist) => {
-            if (!artist?.picture && artist?.id && pictureMap.has(artist.id)) {
-                return { ...artist, picture: pictureMap.get(artist.id) };
-            }
-            return artist;
-        });
+        return '';
     }
 
     getArtistPictureUrl(id, size = '320') {
-        if (!id) {
-            return 'images/monochrome_logo.svg';
-        }
-
         if (typeof id === 'string' && (id.startsWith('http') || id.startsWith('blob:') || id.startsWith('assets/'))) {
             return id;
         }
-
-        const formattedId = String(id).replace(/-/g, '/');
-        return `https://resources.tidal.com/images/${formattedId}/${size}x${size}.jpg`;
+        return isLegacyCover(id) ? legacyCoverUrl(id, size) : COVER_PLACEHOLDER;
     }
 
     getArtistPictureSrcset(id) {
@@ -3506,9 +2159,7 @@ export class LosslessAPI {
             return '';
         }
 
-        const formattedId = String(id).replace(/-/g, '/');
-        const baseUrl = `https://resources.tidal.com/images/${formattedId}`;
-        return `${baseUrl}/160x160.jpg 160w, ${baseUrl}/320x320.jpg 320w, ${baseUrl}/640x640.jpg 640w`;
+        return '';
     }
 
     getVideoCoverUrl(imageId, size = '1280') {
@@ -3523,14 +2174,12 @@ export class LosslessAPI {
             return imageId;
         }
 
-        const formattedId = String(imageId).replace(/-/g, '/');
-        return `https://resources.tidal.com/images/${formattedId}/${size}x720.jpg`;
+        return null;
     }
 
     async clearCache() {
         await this.cache.clear();
         this.streamCache.clear();
-        this.unifiedPlaybackFailures.clear();
     }
 
     getCacheStats() {

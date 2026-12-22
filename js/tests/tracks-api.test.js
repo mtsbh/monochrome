@@ -9,8 +9,54 @@ import {
     normalizeTracksSearchResults,
     extractTracksSuggestions,
     scoreTrackCandidate,
+    parseFlacVorbisTags,
     TracksStreamerAPI,
 } from '../tracks-api.js';
+
+const buildVorbisComment = (tags) => {
+    const encoder = new TextEncoder();
+    const u32 = (value) => {
+        const bytes = new Uint8Array(4);
+        new DataView(bytes.buffer).setUint32(0, value, true);
+        return bytes;
+    };
+    const vendor = encoder.encode('test');
+    const entries = tags.map((tag) => encoder.encode(tag));
+    const length = 4 + vendor.length + 4 + entries.reduce((sum, entry) => sum + 4 + entry.length, 0);
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (const part of [
+        u32(vendor.length),
+        vendor,
+        u32(entries.length),
+        ...entries.flatMap((e) => [u32(e.length), e]),
+    ]) {
+        bytes.set(part, offset);
+        offset += part.length;
+    }
+    return bytes;
+};
+
+const buildFlacBuffer = (tags) => {
+    const comment = buildVorbisComment(tags);
+    const streamInfo = new Uint8Array(34);
+    const header = new Uint8Array([
+        0x66,
+        0x4c,
+        0x61,
+        0x43, // fLaC
+        0x00,
+        0x00,
+        0x00,
+        streamInfo.length, // STREAMINFO, not last
+        ...streamInfo,
+        0x80 | 0x04, // last block, VORBIS_COMMENT
+        (comment.length >> 16) & 0xff,
+        (comment.length >> 8) & 0xff,
+        comment.length & 0xff,
+    ]);
+    return new Uint8Array([...header, ...comment]);
+};
 
 describe('tracks-api module', () => {
     describe('cleanString', () => {
@@ -31,7 +77,7 @@ describe('tracks-api module', () => {
                 artistIds: ['153542153123926016', '152963535956086784'],
                 artistNames: ['Daft Punk', 'Pharrell Williams'],
                 releaseId: '155142458219433984',
-                artwork: 'https://tracks.monochrome.st/proxy/mi/155142458219433984-1A01.jpg',
+                artwork: 'https://apiv2.monochrome.st/proxy/mi/155142458219433984-1A01.jpg',
                 explicit: false,
                 playable: true,
                 duration: 369626,
@@ -54,7 +100,7 @@ describe('tracks-api module', () => {
             expect(track.artist.id).toBe('153542153123926016');
             expect(track.artists.length).toBe(2);
             expect(track.album.id).toBe('155142458219433984');
-            expect(track.url).toBe('https://tracks.monochrome.st/track/155142501534011392');
+            expect(track.url).toBe(`${TRACKS_API_BASE_URL}/track/155142501534011392`);
             expect(track._href).toBe('/track/155142501534011392');
             expect(track.audioQuality).toBe('LOSSLESS');
         });
@@ -71,7 +117,7 @@ describe('tracks-api module', () => {
                 releaseDate: '2013-05-20T00:00:00.000Z',
                 releaseType: 'ALBUM',
                 label: 'Columbia',
-                artwork: 'https://tracks.monochrome.st/proxy/mi/155142458219433984-1A01.jpg',
+                artwork: 'https://apiv2.monochrome.st/proxy/mi/155142458219433984-1A01.jpg',
                 explicit: false,
                 trackCount: 13,
             };
@@ -83,7 +129,7 @@ describe('tracks-api module', () => {
             expect(album.tracksReleaseId).toBe('155142458219433984');
             expect(album.title).toBe('Random Access Memories');
             expect(album.artist.name).toBe('Daft Punk');
-            expect(album.cover).toBe('https://tracks.monochrome.st/proxy/mi/155142458219433984-1A01.jpg');
+            expect(album.cover).toBe('https://apiv2.monochrome.st/proxy/mi/155142458219433984-1A01.jpg');
             expect(album.numberOfTracks).toBe(13);
             expect(album.type).toBe('ALBUM');
             expect(album._href).toBe('/album/155142458219433984');
@@ -97,7 +143,7 @@ describe('tracks-api module', () => {
                 artistId: '153542153123926016',
                 name: 'Daft Punk',
                 displayName: 'Daft Punk',
-                avatar: 'https://tracks.monochrome.st/proxy/c/media/153542153123926016-5A04.jpg',
+                avatar: 'https://apiv2.monochrome.st/proxy/c/media/153542153123926016-5A04.jpg',
                 bio: 'Electronic music duo',
             };
 
@@ -106,7 +152,7 @@ describe('tracks-api module', () => {
             expect(artist.id).toBe('153542153123926016');
             expect(artist.artistId).toBe('153542153123926016');
             expect(artist.name).toBe('Daft Punk');
-            expect(artist.picture).toBe('https://tracks.monochrome.st/proxy/c/media/153542153123926016-5A04.jpg');
+            expect(artist.picture).toBe('https://apiv2.monochrome.st/proxy/c/media/153542153123926016-5A04.jpg');
             expect(artist.biography).toBe('Electronic music duo');
             expect(artist._href).toBe('/artist/153542153123926016');
         });
@@ -174,6 +220,36 @@ describe('tracks-api module', () => {
             expect(score).toBeGreaterThanOrEqual(150);
         });
 
+        it('rejects a live recording for a studio track', () => {
+            const target = { title: 'Forever Young', artist: { name: 'Alphaville' }, duration: 227 };
+            const live = { title: 'Forever Young (Live)', artistNames: ['Alphaville'], duration: 343933 };
+            const untagged = { title: 'Forever Young', artistNames: ['Alphaville'], duration: 343933 };
+            const studio = { title: 'Forever Young', artistNames: ['Alphaville'], duration: 226706 };
+            expect(scoreTrackCandidate(live, target)).toBe(0);
+            expect(scoreTrackCandidate(untagged, target)).toBe(0);
+            expect(scoreTrackCandidate(studio, target)).toBeGreaterThanOrEqual(150);
+            expect(scoreTrackCandidate({ ...live, duration: 227000 }, target)).toBe(0);
+            expect(
+                scoreTrackCandidate(live, { ...target, title: 'Forever Young (Live)', duration: 344 })
+            ).toBeGreaterThanOrEqual(150);
+        });
+
+        it('rejects clean edits for an uncensored target and prefers explicit versions', () => {
+            const target = { title: 'Mask Off', artist: { name: 'Future' }, duration: 204, explicit: true };
+            const clean = { title: 'Mask Off (Clean)', artistNames: ['Future'], duration: 204000, explicit: false };
+            const edited = { title: 'Mask Off - Edited', artistNames: ['Future'], duration: 204000 };
+            const radio = { title: 'Mask Off (Radio Edit)', artistNames: ['Future'], duration: 204000 };
+            const untaggedClean = { title: 'Mask Off', artistNames: ['Future'], duration: 204000, explicit: false };
+            const dirty = { title: 'Mask Off', artistNames: ['Future'], duration: 204000, explicit: true };
+            expect(scoreTrackCandidate(clean, target)).toBe(0);
+            expect(scoreTrackCandidate(edited, target)).toBe(0);
+            expect(scoreTrackCandidate(radio, target)).toBe(0);
+            expect(scoreTrackCandidate(dirty, target)).toBeGreaterThan(scoreTrackCandidate(untaggedClean, target));
+            expect(
+                scoreTrackCandidate(clean, { ...target, title: 'Mask Off (Edited)', explicit: false })
+            ).toBeGreaterThan(0);
+        });
+
         it('gives low score on completely mismatched tracks', () => {
             const target = { title: 'Bohemian Rhapsody', artist: { name: 'Queen' }, duration: 354 };
             const candidate = { title: 'Karma Police', artistNames: ['Radiohead'], duration: 264000 };
@@ -188,7 +264,7 @@ describe('tracks-api module', () => {
                     trackId: '155142501534011392',
                     title: 'Get Lucky',
                     artistNames: ['Daft Punk'],
-                    artwork: 'https://tracks.monochrome.st/proxy/mi/cover.jpg',
+                    artwork: 'https://apiv2.monochrome.st/proxy/mi/cover.jpg',
                 },
             ];
 
@@ -210,7 +286,7 @@ describe('tracks-api module', () => {
 
         it('generates direct stream URL for any track ID', () => {
             const streamInfo = api.getStreamUrl('155142501534011392');
-            expect(streamInfo.url).toBe('https://tracks.monochrome.st/track/155142501534011392');
+            expect(streamInfo.url).toBe(`${TRACKS_API_BASE_URL}/track/155142501534011392`);
             expect(streamInfo.provider).toBe('monochrome');
             expect(streamInfo.quality).toBe('LOSSLESS');
             expect(streamInfo.qualityDisplay).toBe('FLAC');
@@ -227,7 +303,7 @@ describe('tracks-api module', () => {
 
             const stream = await api.resolveTrackStream(track);
             expect(stream).toBeDefined();
-            expect(stream.url).toBe('https://tracks.monochrome.st/track/155142501534011392');
+            expect(stream.url).toBe(`${TRACKS_API_BASE_URL}/track/155142501534011392`);
         });
 
         it('resolves external track via search lookup when matching candidate found', async () => {
@@ -255,8 +331,28 @@ describe('tracks-api module', () => {
 
             const stream = await api.resolveTrackStream(externalTrack);
             expect(stream).toBeDefined();
-            expect(stream.url).toBe('https://tracks.monochrome.st/track/157107766404747264');
+            expect(stream.url).toBe(`${TRACKS_API_BASE_URL}/track/157107766404747264`);
             expect(externalTrack.tracksTrackId).toBe('157107766404747264');
+        });
+    });
+
+    describe('parseFlacVorbisTags', () => {
+        it('extracts upper-cased tags from FLAC metadata blocks', () => {
+            const buffer = buildFlacBuffer([
+                'TITLE=Niciun Glonț Nu Doare Cât Dragostea',
+                'ARTIST=Killa Fonic',
+                'COPYRIGHT=KHK distributed by Global Records',
+            ]);
+
+            const tags = parseFlacVorbisTags(buffer);
+            expect(tags.TITLE).toEqual(['Niciun Glonț Nu Doare Cât Dragostea']);
+            expect(tags.ARTIST).toEqual(['Killa Fonic']);
+            expect(tags.COPYRIGHT).toEqual(['KHK distributed by Global Records']);
+        });
+
+        it('returns null for buffers without FLAC metadata', () => {
+            expect(parseFlacVorbisTags(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]))).toBeNull();
+            expect(parseFlacVorbisTags(new Uint8Array())).toBeNull();
         });
     });
 });

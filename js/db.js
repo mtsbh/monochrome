@@ -1,3 +1,4 @@
+import { toSeconds, normalizeTrackDurations } from './duration.js';
 // A value IndexedDB can use as a record key for a keyPath store.
 function isValidIDBKey(value) {
     if (value === null || value === undefined) return false;
@@ -258,6 +259,17 @@ export class MusicDatabase {
         }
     }
 
+    async getFavorite(type, id) {
+        const plural = type === 'mix' ? 'mixes' : `${type}s`;
+        try {
+            const get = (key) => this.performTransaction(`favorites_${plural}`, 'readonly', (store) => store.get(key));
+            const numeric = /^\d{1,15}$/.test(String(id)) ? Number(id) : null;
+            return (await get(String(id))) || (numeric !== null ? await get(numeric) : null) || null;
+        } catch {
+            return null;
+        }
+    }
+
     async getFavorites(type) {
         const plural = type === 'mix' ? 'mixes' : `${type}s`;
         const storeName = `favorites_${plural}`;
@@ -294,7 +306,7 @@ export class MusicDatabase {
             return {
                 ...base,
                 title: item.title || null,
-                duration: item.duration || null,
+                duration: toSeconds(item.duration) || null,
                 explicit: item.explicit || false,
                 // Keep minimal artist info
                 artist: item.artist || (item.artists && item.artists.length > 0 ? item.artists[0] : null) || null,
@@ -339,7 +351,7 @@ export class MusicDatabase {
                 ...base,
                 type: 'video',
                 title: item.title || null,
-                duration: item.duration || null,
+                duration: toSeconds(item.duration) || null,
                 image: item.image || item.cover || null,
                 artist: item.artist || (item.artists && item.artists.length > 0 ? item.artists[0] : null) || null,
                 artists: item.artists?.map((a) => ({ id: a.id, name: a.name || null })) || [],
@@ -465,7 +477,9 @@ export class MusicDatabase {
                 const oldest = allPinned.sort((a, b) => a.pinnedAt - b.pinnedAt)[0];
                 await this.performTransaction(storeName, 'readwrite', (store) => store.delete(oldest.id));
             }
-            const entry = { ...minifiedItem, pinnedAt: Date.now() };
+            // Keep pinnedAt strictly increasing so same-millisecond pins still have a defined order.
+            const latest = allPinned.reduce((max, p) => Math.max(max, p.pinnedAt || 0), 0);
+            const entry = { ...minifiedItem, pinnedAt: Math.max(Date.now(), latest + 1) };
             await this.performTransaction(storeName, 'readwrite', (store) => store.put(entry));
             return true;
         }
@@ -756,7 +770,13 @@ export class MusicDatabase {
     }
 
     async getPlaylist(playlistId) {
-        return await this.performTransaction('user_playlists', 'readonly', (store) => store.get(playlistId));
+        const playlist = await this.performTransaction('user_playlists', 'readonly', (store) => store.get(playlistId));
+        if (playlist && normalizeTrackDurations(playlist.tracks)) {
+            await this.performTransaction('user_playlists', 'readwrite', (store) => store.put(playlist)).catch(
+                () => {}
+            );
+        }
+        return playlist;
     }
 
     async updatePlaylist(playlist) {
@@ -842,6 +862,8 @@ export class MusicDatabase {
                             this._updatePlaylistMetadata(playlist);
                             needsUpdate = true;
                         }
+
+                        if (normalizeTrackDurations(playlist.tracks)) needsUpdate = true;
 
                         if (needsUpdate) {
                             // We are in a readwrite transaction, so we can put back

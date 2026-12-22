@@ -1,6 +1,6 @@
-//router.js
 import { getTrackArtists } from './utils.js';
 import { loadProfile } from './profile.js';
+import { renderDownloadPage } from './app-downloads.js';
 
 // Capture native pushState before analytics scripts (e.g. Plausible) patch it.
 // Plausible monkey-patches history.pushState to fire analytics events, and when
@@ -40,14 +40,9 @@ export function createRouter(ui) {
         const page = parts[0];
         const param = parts.slice(1).join('/');
 
-        // Helper to extract provider prefix and ID from params
-        // Supports formats like: /track/t/123 (Tidal), /track/123 (default)
         const extractProviderAndId = (p) => {
             if (p.startsWith('t/')) {
-                return { provider: 'tidal', id: p.slice(2) };
-            }
-            if (p.startsWith('apple/')) {
-                return { provider: 'apple', id: p.slice(6) };
+                return { provider: 'legacy', id: p.slice(2) };
             }
             if (p.startsWith('tracks/')) {
                 return { provider: 'tracks', id: p.slice(7) };
@@ -58,7 +53,7 @@ export function createRouter(ui) {
             if (p.startsWith('monochrome/')) {
                 return { provider: 'tracks', id: p.slice(11) };
             }
-            return { provider: null, id: p };
+            return { provider: null, id: p.replace(/%3A/gi, ':') };
         };
 
         switch (page) {
@@ -154,6 +149,10 @@ export function createRouter(ui) {
                 break;
             case 'donate':
                 ui.showPage('donate');
+                break;
+            case 'download':
+                await ui.showPage('download');
+                await renderDownloadPage();
                 break;
             case 'user':
                 if (param && param.startsWith('@') && !param.includes('/')) {

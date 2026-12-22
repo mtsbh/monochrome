@@ -6,6 +6,7 @@ import {
     getTrackArtists,
     positionMenu,
     getShareUrl,
+    copyText,
     escapeHtml,
 } from './utils.js';
 import {
@@ -20,16 +21,29 @@ import {
     keyboardShortcuts,
 } from './storage.js';
 import { showNotification, downloadTrackWithMetadata, downloadAlbum, downloadPlaylist } from './downloads.js';
+import { removeModal } from './modal.js';
 import { downloadQualitySettings } from './storage.js';
+import { isExclusiveActive } from './native-audio.js';
+import { clearPlaybackSession, isPlaybackSessionRejected, withPlaybackSession } from './playback-session.js';
 import { updateTabTitle, navigate } from './router.js';
 import { db } from './db.js';
 import { syncManager } from './accounts/pocketbase.js';
 import { waveformGenerator } from './waveform.js';
 import { audioContextManager } from './audio-context.js';
 import { hapticLongPress, hapticMedium, hapticLight } from './haptics.js';
-import { SVG_BIN, SVG_MUSIC, SVG_MUTE, SVG_PAUSE, SVG_PLAY, SVG_VOLUME, SVG_CHECKBOX, SVG_CHECKBOX_CHECKED } from './icons.js';
+import { SVG_BIN, SVG_MUSIC, SVG_MUTE, SVG_VOLUME, SVG_CHECKBOX, SVG_CHECKBOX_CHECKED } from './icons.js';
 import { partyManager } from './listening-party.js';
 import { MusicAPI } from './music-api.js';
+import {
+    offlineSupported,
+    isOffline,
+    canSaveOffline,
+    saveOffline,
+    removeOffline,
+    collectionKey,
+    isCollectionOffline,
+    removeOfflineCollection,
+} from './offline.js';
 import { LyricsManager } from './lyrics.js';
 import { Player } from './player.js';
 import { UIRenderer } from './ui.js';
@@ -61,7 +75,7 @@ function showDonationPrompt() {
         </div>
     `;
     const dismiss = () => {
-        el.style.animation = 'slide-out 0.3s ease forwards';
+        el.style.animation = 'slide-out 0.2s cubic-bezier(0.23, 1, 0.32, 1) forwards';
         setTimeout(() => el.remove(), 300);
     };
     el.querySelector('[data-action="dismiss"]').onclick = dismiss;
@@ -506,7 +520,7 @@ async function handleSelectionAction(action) {
                     await downloadTrackWithMetadata(
                         track,
                         downloadQualitySettings.getQuality(),
-                        MusicAPI.instance.tidalAPI,
+                        MusicAPI.instance.catalogAPI,
                         LyricsManager.instance
                     );
                 }
@@ -543,7 +557,67 @@ export async function initializePlayerEvents(player, audioPlayer, scrobbler, ui)
     const _PLAYED_ALBUMS_KEY = 'played-album-ids';
     const _playedAlbumIds = new Set(JSON.parse(localStorage.getItem(_PLAYED_ALBUMS_KEY) || '[]'));
 
+    const retryStream = (element, reason) => {
+        if (!player.currentTrack) return;
+        const failedSrc = element.currentSrc || element.src;
+        if (failedSrc && !retryStream.checkingSession && Date.now() - (retryStream.lastRenew || 0) > 60000) {
+            retryStream.checkingSession = true;
+            void isPlaybackSessionRejected(failedSrc)
+                .then((rejected) => {
+                    if (!rejected) return failStream(element, reason);
+                    clearPlaybackSession();
+                    retryStream.lastRenew = Date.now();
+                    console.warn(`${reason}: playback session rejected, renewing`);
+                    player.playTrackFromQueue(element.currentTime || 0);
+                })
+                .finally(() => {
+                    retryStream.checkingSession = false;
+                });
+            return;
+        }
+        failStream(element, reason);
+    };
+
+    const failStream = (element, reason) => {
+        if (player.recoverMidPlay(element, reason)) return;
+        if (player.failover(element, reason)) return;
+        const failed = player.currentStreamInfo;
+        const key = failed?.listenId || element.currentSrc || element.src || player.currentTrack?.id;
+        if (failStream.lastKey === key) return;
+        failStream.lastKey = key;
+        console.warn(`${reason}, giving up`);
+        element.pause();
+        player.setLoadingState(false);
+        player.reportUnavailable(player.currentTrack, new Error(reason), true);
+    };
+
+    const STALL_TIMEOUT_MS = 12000;
+
     const setupMediaListeners = (element) => {
+        let stallTimer = null;
+        const clearStall = () => {
+            clearTimeout(stallTimer);
+            stallTimer = null;
+        };
+        const armStall = () => {
+            if (stallTimer || player.activeElement !== element || element.paused) return;
+            const stalledAt = element.currentTime;
+            stallTimer = setTimeout(() => {
+                stallTimer = null;
+                if (player.activeElement !== element || element.paused || !element.src) return;
+                if (element.readyState >= 3 || element.currentTime !== stalledAt) return;
+                retryStream(element, 'Stream stalled');
+            }, STALL_TIMEOUT_MS);
+        };
+        element.addEventListener('waiting', armStall);
+        element.addEventListener('stalled', armStall);
+        element.addEventListener('playing', clearStall);
+        element.addEventListener('pause', clearStall);
+        element.addEventListener('emptied', clearStall);
+        element.addEventListener('timeupdate', () => {
+            if (stallTimer && element.readyState >= 3) clearStall();
+        });
+
         element.addEventListener('loadstart', () => {
             if (player.activeElement === element) {
                 historyLoggedTrackId = null;
@@ -552,8 +626,6 @@ export async function initializePlayerEvents(player, audioPlayer, scrobbler, ui)
 
         element.addEventListener('play', async () => {
             if (player.activeElement !== element) return;
-
-            player.isLoadingTrack = false;
 
             if (!audioContextManager.isReady()) {
                 audioContextManager.init(element);
@@ -603,7 +675,7 @@ export async function initializePlayerEvents(player, audioPlayer, scrobbler, ui)
                 await updateWaveform();
             }
 
-            playPauseBtn.innerHTML = SVG_PAUSE(20);
+            player.renderPlayState();
             player.updateMediaSessionPlaybackState();
             player.updateMediaSessionPositionState();
             updateTabTitle(player);
@@ -617,9 +689,7 @@ export async function initializePlayerEvents(player, audioPlayer, scrobbler, ui)
 
         element.addEventListener('pause', () => {
             if (player.activeElement !== element) return;
-            if (!player.isLoadingTrack) {
-                playPauseBtn.innerHTML = SVG_PLAY(20);
-            }
+            player.renderPlayState();
             player.updateMediaSessionPlaybackState();
             player.updateMediaSessionPositionState();
         });
@@ -636,6 +706,7 @@ export async function initializePlayerEvents(player, audioPlayer, scrobbler, ui)
             }
             listeningTracker.forceFlush();
             _previousTrackId = null;
+            if (player.consumeSleepAtTrackEnd()) return;
             void player.playNext(0, { preserveGestureToken: true });
         });
 
@@ -650,8 +721,9 @@ export async function initializePlayerEvents(player, audioPlayer, scrobbler, ui)
                 progressFill.style.width = `${(currentTime / duration) * 100}%`;
                 currentTimeEl.textContent = formatTime(currentTime);
 
-                const removeSilence = silenceRemovalSettings.isEnabled();
-                const crossfadeEnabled = crossfadeSettings.isEnabled();
+                const exclusive = isExclusiveActive();
+                const removeSilence = !exclusive && silenceRemovalSettings.isEnabled();
+                const crossfadeEnabled = !exclusive && crossfadeSettings.isEnabled();
                 if (duration && (removeSilence || crossfadeEnabled)) {
                     const {
                         leadingSilenceSeconds = 0,
@@ -756,23 +828,10 @@ export async function initializePlayerEvents(player, audioPlayer, scrobbler, ui)
             }
 
             console.error(`Media playback error (${element.id}):`, errorMsg, e);
-            player.isLoadingTrack = false;
-            playPauseBtn.innerHTML = SVG_PLAY(20);
+            player.setLoadingState(false);
 
-            const canFallback =
-                player.quality === 'HI_RES_LOSSLESS' &&
-                errorMsg.includes('Source not supported') &&
-                errorMsg.includes('0x80004005') &&
-                !player.isFallbackRetry;
-
-            if (canFallback) {
-                console.warn('Hi-Res failed due to DASH.js Error (FUCK DASH)');
-            }
-
-            if (player.currentTrack && error && error.code !== 1) {
-                if (player.isFallbackInProgress || canFallback) {
-                    return;
-                }
+            if (player.currentTrack && error && (error.code === 2 || error.code === 4)) {
+                retryStream(element, 'Stream failed');
             }
         });
 
@@ -828,24 +887,14 @@ export async function initializePlayerEvents(player, audioPlayer, scrobbler, ui)
     // Sleep Timer for desktop
     if (sleepTimerBtnDesktop) {
         sleepTimerBtnDesktop.addEventListener('click', () => {
-            if (player.isSleepTimerActive()) {
-                player.clearSleepTimer();
-                showNotification('Sleep timer cancelled');
-            } else {
-                showSleepTimerModal(player);
-            }
+            showSleepTimerModal(player);
         });
     }
 
     // Sleep Timer for mobile
     if (sleepTimerBtnMobile) {
         sleepTimerBtnMobile.addEventListener('click', () => {
-            if (player.isSleepTimerActive()) {
-                player.clearSleepTimer();
-                showNotification('Sleep timer cancelled');
-            } else {
-                showSleepTimerModal(player);
-            }
+            showSleepTimerModal(player);
         });
     }
 
@@ -911,6 +960,16 @@ export async function initializePlayerEvents(player, audioPlayer, scrobbler, ui)
         return true;
     };
 
+    const waveformSourceUrl = (info) => {
+        if (info?.listenId && info.sourceUrl) {
+            const u = new URL(info.sourceUrl);
+            u.searchParams.set('q', 'low');
+            u.searchParams.delete('n');
+            return withPlaybackSession(u.toString());
+        }
+        return info?.url || player.activeElement?.currentSrc || null;
+    };
+
     const updateWaveform = async () => {
         const progressBar = document.getElementById('progress-bar');
         const playerControls = document.querySelector('.player-controls');
@@ -948,6 +1007,13 @@ export async function initializePlayerEvents(player, audioPlayer, scrobbler, ui)
                     player.currentTrack?.waveform ||
                     null;
                 let waveData = await waveformGenerator.loadWaveformData(waveformObj, targetTrackId);
+                if (!waveData?.samples?.length && !waveData?.pngUrl && showWaveform) {
+                    waveData = await waveformGenerator.generateWaveformData(
+                        waveformSourceUrl(player.currentStreamInfo),
+                        targetTrackId,
+                        player.currentTrack.duration || null
+                    );
+                }
                 let samples = waveData?.samples || null;
                 if (!samples?.length && waveData?.pngUrl) {
                     samples = await waveformGenerator.loadWaveformPngSamples(waveData.pngUrl);
@@ -1049,10 +1115,23 @@ function initializeSmoothSliders(player) {
         setter(position);
     };
 
+    const seekTooltip = document.getElementById('seek-tooltip');
+
+    const placeTooltip = (position, duration) => {
+        const known = Number.isFinite(duration) && duration > 0;
+        progressBar.classList.toggle('no-time', !known);
+        if (!seekTooltip || !known) return;
+        const width = progressBar.getBoundingClientRect().width;
+        const half = seekTooltip.offsetWidth / 2;
+        seekTooltip.textContent = formatTime(position * duration);
+        seekTooltip.style.left = `${Math.max(half, Math.min(width - half, position * width))}px`;
+    };
+
     const updateSeekUI = (position) => {
         const activeEl = player.activeElement;
         if (!isNaN(activeEl.duration)) {
             progressFill.style.width = `${position * 100}%`;
+            placeTooltip(position, activeEl.duration);
             if (currentTimeEl) {
                 currentTimeEl.textContent = formatTime(position * activeEl.duration);
             }
@@ -1063,6 +1142,7 @@ function initializeSmoothSliders(player) {
     progressBar.addEventListener('mousedown', (e) => {
         const activeEl = player.activeElement;
         isSeeking = true;
+        progressBar.classList.add('is-scrubbing');
         wasPlaying = !activeEl.paused;
         if (wasPlaying) activeEl.pause();
 
@@ -1077,6 +1157,7 @@ function initializeSmoothSliders(player) {
         const activeEl = player.activeElement;
         e.preventDefault();
         isSeeking = true;
+        progressBar.classList.add('is-scrubbing');
         wasPlaying = !activeEl.paused;
         if (wasPlaying) activeEl.pause();
 
@@ -1088,24 +1169,11 @@ function initializeSmoothSliders(player) {
         updateSeekUI(position);
     });
 
-    // Hover tooltip showing seek target time
-    const seekTooltip = document.getElementById('seek-tooltip');
-
     progressBar.addEventListener('mousemove', (e) => {
-        if (isSeeking) return; // drag already shows seek time, no need for tooltip
-
-        const activeEl = player.activeElement;
-        const duration = activeEl.duration;
-
         seek(progressBar, e, (position) => {
-            seekTooltip.textContent = formatTime(position * duration);
-            seekTooltip.style.left = `${e.clientX - progressBar.getBoundingClientRect().left}px`;
-            seekTooltip.style.opacity = `1`;
+            progressBar.style.setProperty('--hover', `${position * 100}%`);
+            if (!isSeeking) placeTooltip(position, player.activeElement.duration);
         });
-    });
-
-    progressBar.addEventListener('mouseleave', () => {
-        seekTooltip.style.opacity = `0`;
     });
 
     document.addEventListener('mousemove', (e) => {
@@ -1169,6 +1237,7 @@ function initializeSmoothSliders(player) {
                 void player.seekTo(lastSeekPosition * activeEl.duration, { resume: wasPlaying });
             }
             isSeeking = false;
+            progressBar.classList.remove('is-scrubbing');
             suppressNextSeekClick = true;
         }
 
@@ -1184,6 +1253,7 @@ function initializeSmoothSliders(player) {
                 void player.seekTo(lastSeekPosition * activeEl.duration, { resume: wasPlaying });
             }
             isSeeking = false;
+            progressBar.classList.remove('is-scrubbing');
             suppressNextSeekClick = true;
         }
 
@@ -1523,7 +1593,15 @@ export async function handleTrackAction(
 
     // Collection Actions (Album, Playlist, Mix)
     const isCollection = ['album', 'playlist', 'user-playlist', 'mix'].includes(type);
-    const collectionActions = ['play-card', 'shuffle-play-card', 'add-to-queue', 'play-next', 'download', 'start-mix'];
+    const collectionActions = [
+        'play-card',
+        'shuffle-play-card',
+        'add-to-queue',
+        'play-next',
+        'download',
+        'start-mix',
+        'toggle-offline',
+    ];
 
     if (isCollection && collectionActions.includes(action)) {
         try {
@@ -1600,6 +1678,17 @@ export async function handleTrackAction(
 
             // Filter blocked tracks from collections
             tracks = contentBlockingSettings.filterTracks(tracks);
+
+            if (action === 'toggle-offline') {
+                await toggleOffline(
+                    tracks,
+                    collectionItem.title || collectionItem.name,
+                    player,
+                    api,
+                    collectionKey(type, item)
+                );
+                return;
+            }
 
             if (action === 'add-to-queue') {
                 player.addToQueue(tracks);
@@ -1693,6 +1782,8 @@ export async function handleTrackAction(
         }
     } else if (action === 'download') {
         await downloadTrackWithMetadata(item, downloadQualitySettings.getQuality(), api, lyricsManager);
+    } else if (action === 'toggle-offline') {
+        await toggleOffline([item], item.title, player, api);
     } else if (action === 'toggle-like') {
         const added = await db.toggleFavorite(type, item);
         await syncManager.syncLibraryItem(type, item, added);
@@ -1849,11 +1940,11 @@ export async function handleTrackAction(
         if (trackerSheetId) {
             navigate(`/unreleased/${trackerSheetId}`);
         } else if (artistId) {
-            navigate(`/artist/${artistId}`);
+            navigate(`/artist/${(await api.catalogEntityId?.(item, 'artist', artistId)) ?? artistId}`);
         }
     } else if (action === 'go-to-album') {
         if (item.album?.id) {
-            navigate(`/album/${item.album.id}`);
+            navigate(`/album/${(await api.catalogEntityId?.(item, 'album', item.album.id)) ?? item.album.id}`);
         }
     } else if (action === 'copy-link' || action === 'share') {
         // Use stored href from card if available, otherwise construct URL
@@ -1862,12 +1953,7 @@ export async function handleTrackAction(
         const typeForUrl = type === 'user-playlist' ? 'userplaylist' : type;
         const url = getShareUrl(storedHref ? storedHref : `/${typeForUrl}/${item.id || item.uuid}`);
 
-        await navigator.clipboard
-            .writeText(url)
-            .then(() => {
-                showNotification('Link copied to clipboard!');
-            })
-            .catch(console.error);
+        if (await copyText(url)) showNotification('Link copied to clipboard!');
     } else if (action === 'open-in-new-tab') {
         // Use stored href from card if available, otherwise construct URL
         const contextMenu = document.getElementById('context-menu');
@@ -1878,8 +1964,8 @@ export async function handleTrackAction(
 
         window.open(url, '_blank');
     } else if (action === 'open-in-harmony') {
-        const albumId = item.id;
-        const harmonyUrl = `https://harmony.pulsewidth.org.uk/release?url=${encodeURIComponent(`https://tidal.com/album/${albumId}`)}&gtin=&region=&musicbrainz=&deezer=&itunes=&spotify=&tidal=&beatport=`;
+        const gtin = item.upc || item.gtin || '';
+        const harmonyUrl = `https://harmony.pulsewidth.org.uk/release?url=&gtin=${encodeURIComponent(gtin)}&region=&musicbrainz=&deezer=&itunes=&spotify=&beatport=`;
         window.open(harmonyUrl, '_blank');
     } else if (action === 'track-info') {
         // Show detailed track info modal
@@ -1895,8 +1981,8 @@ export async function handleTrackAction(
                 : 'Unknown';
 
             infoHTML = `
-                <div style="padding: 1.5rem; max-width: 500px; max-height: 80vh; overflow-y: auto;">
-                    <h3 style="margin-bottom: 1rem; font-size: 1.3rem; font-weight: 600;">${escapeHtml(item.title)}</h3>
+                <div class="modal-content medium">
+                    <h3 class="modal-title" style="margin-bottom: 1rem;">${escapeHtml(item.title)}</h3>
                     <div style="color: var(--muted-foreground); font-size: 0.9rem; line-height: 1.8;">
                         <div style="margin-bottom: 1rem; padding: 0.75rem; background: var(--accent); border-radius: 8px;">
                             <p style="color: var(--primary); font-weight: 500;">Unreleased Track</p>
@@ -1965,8 +2051,8 @@ export async function handleTrackAction(
             const bitrate = item.bitrate ? `${item.bitrate} kbps` : '';
 
             infoHTML = `
-                <div style="padding: 1.5rem; max-width: 500px; max-height: 80vh; overflow-y: auto;">
-                    <h3 style="margin-bottom: 1rem; font-size: 1.3rem; font-weight: 600;">${escapeHtml(item.title)}</h3>
+                <div class="modal-content medium">
+                    <h3 class="modal-title" style="margin-bottom: 1rem;">${escapeHtml(item.title)}</h3>
                     <div style="color: var(--muted-foreground); font-size: 0.9rem; line-height: 1.8;">
                         <div style="display: grid; gap: 0.5rem;">
                             <p><strong style="color: var(--foreground);">Artist:</strong> ${escapeHtml(getTrackArtists(item))}</p>
@@ -2022,16 +2108,14 @@ export async function handleTrackAction(
 
         // Create and show modal
         const modal = document.createElement('div');
-        modal.className = 'modal-overlay';
-        modal.style.cssText =
-            'position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.8); display: flex; align-items: center; justify-content: center; z-index: 10000;';
+        modal.className = 'modal active';
         modal.innerHTML = infoHTML;
         modal.onclick = (e) => {
-            if (e.target === modal) modal.remove();
+            if (e.target === modal) removeModal(modal);
         };
         const closeBtn = modal.querySelector('.track-info-close-btn');
         if (closeBtn) {
-            closeBtn.onclick = () => modal.remove();
+            closeBtn.onclick = () => removeModal(modal);
         }
         document.body.appendChild(modal);
     } else if (action === 'open-original-url') {
@@ -2111,6 +2195,43 @@ export async function handleTrackAction(
                 showNotification('Playlist deleted, but the library could not be refreshed.');
             }
         }
+    }
+}
+
+export async function toggleOffline(tracks, label, _player, api, collection = null) {
+    const eligible = tracks.filter(canSaveOffline);
+    const name = label || 'Track';
+    if (collection && isCollectionOffline(collection)) {
+        const n = await removeOfflineCollection(collection);
+        showNotification(`Removed ${n} downloads from ${name}`);
+        return;
+    }
+    if (!eligible.length) {
+        showNotification('Nothing here can be downloaded for offline listening');
+        return;
+    }
+    if (!collection && eligible.every(isOffline)) {
+        const n = await removeOffline(eligible);
+        showNotification(n === 1 && eligible.length === 1 ? `Removed download: ${name}` : `Removed ${n} downloads`);
+        return;
+    }
+    const missing = eligible.filter((t) => !isOffline(t)).length;
+    if (missing) {
+        showNotification(
+            missing === 1 && !collection
+                ? `Downloading ${name} for offline`
+                : `Downloading ${missing} tracks for offline`
+        );
+    }
+    const r = await saveOffline(eligible, { api, quality: downloadQualitySettings.getQuality(), collection });
+    if (r.failed) {
+        showNotification(`${r.failed} of ${r.failed + r.saved} offline downloads failed`, { type: 'error' });
+    } else if (r.saved || collection) {
+        showNotification(
+            eligible.length === 1
+                ? `${name} is available offline`
+                : `${name} is available offline (${eligible.length} tracks)`
+        );
     }
 }
 
@@ -2198,6 +2319,17 @@ async function updateContextMenuLikeState(contextMenu, contextTrack) {
             item.textContent = label;
         }
     });
+
+    const offlineItem = contextMenu.querySelector('li[data-action="toggle-offline"]');
+    if (offlineItem) {
+        if (!offlineSupported || (type === 'track' && !canSaveOffline(contextTrack))) {
+            offlineItem.style.display = 'none';
+        } else if (offlineItem.style.display !== 'none') {
+            const saved =
+                type === 'track' ? isOffline(contextTrack) : isCollectionOffline(collectionKey(type, contextTrack));
+            offlineItem.textContent = saved ? 'Remove download' : 'Download for offline';
+        }
+    }
 
     // Handle multiple artists for "Go to artist"
     const artistItem = contextMenu.querySelector('li[data-action="go-to-artist"]');
@@ -2725,6 +2857,10 @@ export function initializeTrackInteractions(player, api, mainContent, contextMen
                         await showMultiSelectPlaylistModal(selectedTracks);
                         clearSelection();
                         break;
+                    case 'toggle-offline':
+                        clearSelection();
+                        await toggleOffline(selectedTracks, null, player, api);
+                        break;
                     case 'download':
                         showNotification(`Downloading ${selectedTracks.length} tracks`);
                         clearSelection();
@@ -2757,17 +2893,17 @@ export function initializeTrackInteractions(player, api, mainContent, contextMen
     });
 
     // Now playing bar interactions
-    document.querySelector('.now-playing-bar .title')?.addEventListener('click', () => {
+    document.querySelector('.now-playing-bar .title')?.addEventListener('click', async () => {
         const track = player.currentTrack;
         if (track?.album?.id) {
-            navigate(`/album/${track.album.id}`);
+            navigate(`/album/${await api.catalogEntityId(track, 'album', track.album.id)}`);
         }
     });
 
-    document.querySelector('.now-playing-bar .album')?.addEventListener('click', () => {
+    document.querySelector('.now-playing-bar .album')?.addEventListener('click', async () => {
         const track = player.currentTrack;
         if (track?.album?.id) {
-            navigate(`/album/${track.album.id}`);
+            navigate(`/album/${await api.catalogEntityId(track, 'album', track.album.id)}`);
         }
     });
 
@@ -2859,51 +2995,104 @@ export function initializeTrackInteractions(player, api, mainContent, contextMen
     }
 }
 
+const SLEEP_PRESETS = [
+    [15, '15 min'],
+    [30, '30 min'],
+    [45, '45 min'],
+    [60, '1 hour'],
+    [90, '1.5 hours'],
+    [120, '2 hours'],
+];
+
+function formatMinutes(m) {
+    if (m < 60) return `${m} minute${m === 1 ? '' : 's'}`;
+    const h = m / 60;
+    return Number.isInteger(h) ? `${h} hour${h === 1 ? '' : 's'}` : `${Math.floor(h)}h ${m % 60}m`;
+}
+
+let sleepModalBound = false;
+
 function showSleepTimerModal(player) {
     const modal = document.getElementById('sleep-timer-modal');
     if (!modal) return;
+    const grid = modal.querySelector('.sleep-presets');
+    const status = modal.querySelector('.sleep-status');
+    const statusTime = modal.querySelector('.sleep-status-time');
+    const custom = document.getElementById('custom-minutes');
 
-    const closeModal = () => {
-        modal.classList.remove('active');
-        cleanup();
+    if (!grid.childElementCount) {
+        grid.innerHTML =
+            SLEEP_PRESETS.map(
+                ([m, l]) => `<button type="button" class="sleep-chip" data-minutes="${m}">${l}</button>`
+            ).join('') +
+            '<button type="button" class="sleep-chip sleep-chip-wide" data-minutes="track">End of current track</button>';
+    }
+
+    const render = () => {
+        const active = player.isSleepTimerActive();
+        status.hidden = !active;
+        if (!active) return;
+        if (player.sleepTimer === 'track') {
+            statusTime.textContent = 'After this track';
+        } else {
+            const r = player.getSleepTimerRemaining() || 0;
+            const h = Math.floor(r / 3600);
+            const m = Math.floor((r % 3600) / 60);
+            const s = r % 60;
+            statusTime.textContent = `${h ? `${h}:${String(m).padStart(2, '0')}` : m}:${String(s).padStart(2, '0')}`;
+        }
+        modal.querySelector('#sleep-extend-btn').hidden = player.sleepTimer === 'track';
     };
 
-    const handleOptionClick = (e) => {
-        const timerOption = e.target.closest('.timer-option');
-        if (timerOption) {
-            let minutes;
-            if (timerOption.id === 'custom-timer-btn') {
-                const customInput = document.getElementById('custom-minutes');
-                minutes = parseInt(customInput.value);
-                if (!minutes || minutes < 1) {
-                    showNotification('Please enter a valid number of minutes');
+    if (!sleepModalBound) {
+        sleepModalBound = true;
+        const close = () => modal.classList.remove('active');
+        const start = (minutes) => {
+            player.setSleepTimer(minutes);
+            showNotification(
+                minutes === 'track'
+                    ? 'Playback will stop after this track'
+                    : `Sleep timer set for ${formatMinutes(minutes)}`
+            );
+            close();
+        };
+        modal.addEventListener('click', (e) => {
+            const chip = e.target.closest('.sleep-chip');
+            if (chip) {
+                const v = chip.dataset.minutes;
+                start(v === 'track' ? 'track' : parseInt(v, 10));
+                return;
+            }
+            const id = e.target.closest('button')?.id;
+            if (id === 'custom-timer-btn') {
+                const m = parseInt(custom.value, 10);
+                if (!m || m < 1 || m > 720) {
+                    custom.focus();
+                    custom.classList.add('invalid');
                     return;
                 }
-            } else {
-                minutes = parseInt(timerOption.dataset.minutes);
+                custom.value = '';
+                start(m);
+            } else if (id === 'sleep-off-btn') {
+                player.clearSleepTimer();
+                showNotification('Sleep timer turned off');
+                close();
+            } else if (id === 'sleep-extend-btn') {
+                player.extendSleepTimer(15);
+                render();
+            } else if (id === 'cancel-sleep-timer' || e.target.classList.contains('modal-overlay')) {
+                close();
             }
+        });
+        custom.addEventListener('input', () => custom.classList.remove('invalid'));
+        custom.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') document.getElementById('custom-timer-btn').click();
+        });
+        document.addEventListener('sleeptimer:tick', () => {
+            if (modal.classList.contains('active')) render();
+        });
+    }
 
-            if (minutes) {
-                player.setSleepTimer(minutes);
-                showNotification(`Sleep timer set for ${minutes} minute${minutes === 1 ? '' : 's'}`);
-                closeModal();
-            }
-        }
-    };
-
-    const handleCancel = (e) => {
-        if (e.target.id === 'cancel-sleep-timer' || e.target.classList.contains('modal-overlay')) {
-            closeModal();
-        }
-    };
-
-    const cleanup = () => {
-        modal.removeEventListener('click', handleOptionClick);
-        modal.removeEventListener('click', handleCancel);
-    };
-
-    modal.addEventListener('click', handleOptionClick);
-    modal.addEventListener('click', handleCancel);
-
+    render();
     modal.classList.add('active');
 }

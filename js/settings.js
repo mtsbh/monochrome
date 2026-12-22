@@ -9,7 +9,6 @@ import {
     disableBlurEffectsSettings,
     dynamicColorSettings,
     cardSettings,
-    artistBannerSettings,
     waveformSettings,
     silenceRemovalSettings,
     crossfadeSettings,
@@ -37,22 +36,19 @@ import {
     pwaUpdateSettings,
     contentBlockingSettings,
     musicProviderSettings,
-    deezerFallbackSettings,
-    gaplessPlaybackSettings,
     analyticsSettings,
     modalSettings,
-    preferDolbyAtmosSettings,
-    nativeOsAtmosSettings,
     binauralDspSettings,
     fullscreenCoverNoRoundSettings,
-    fullscreenCoverVanillaTiltSettings,
-    fullscreenCoverTiltDistanceSettings,
-    fullscreenCoverTiltSpeedSettings,
     devModeSettings,
     serverDisruptionSettings,
+    sourceLockSettings,
+    exclusiveModeSettings,
 } from './storage.js';
-import { createQualityBadgeHTML, escapeHtml, getTrackTitle } from './utils.js';
+import { escapeHtml } from './utils.js';
+import { isWindowsDesktop, setExclusiveMode, getOutputStatus } from './native-audio.js';
 import { audioContextManager, getPresetsForBandCount } from './audio-context.js';
+import { deviceConnect, connectSettings, defaultDeviceName } from './device-connect.js';
 import { calculateBiquadResponse, interpolate, getNormalizationOffset, runAutoEqAlgorithm } from './autoeq-engine.js';
 import { parseRawData, TARGETS, SPEAKER_TARGETS } from './autoeq-data.js';
 import { fetchAutoEqIndex, fetchHeadphoneData, searchHeadphones, POPULAR_HEADPHONES } from './autoeq-importer.js';
@@ -61,7 +57,8 @@ import { authManager } from './accounts/auth.js';
 import { syncManager } from './accounts/pocketbase.js';
 import { containerFormats, customFormats } from './ffmpegFormats.ts';
 import { BulkDownloadMethod, modernSettings } from './ModernSettings.js';
-import { canBrowserStreamAtmosQuality } from './platform-detection.js';
+import { createModal } from './modal.js';
+import { offlineSupported, clearOffline } from './offline.js';
 
 async function getButterchurnPresets(...args) {
     const butterchurnModule = await import('./visualizers/butterchurn.js');
@@ -90,6 +87,16 @@ export async function initializeSettings(scrobbler, player, api, ui) {
     // ========================================
     // Dev Mode
     // ========================================
+    const sourceLockSelect = document.getElementById('source-lock-setting');
+    if (sourceLockSelect) {
+        sourceLockSelect.value = sourceLockSettings.get();
+        sourceLockSelect.addEventListener('change', (e) => {
+            sourceLockSettings.set(e.target.value);
+            api.getAPI?.().streamCache?.clear?.();
+            player.preloadCache?.clear?.();
+        });
+    }
+
     const devModeToggle = document.getElementById('dev-mode-toggle');
     const devModeUrlSetting = document.getElementById('dev-mode-url-setting');
     const devModeUrlInput = document.getElementById('dev-mode-url-input');
@@ -142,6 +149,68 @@ export async function initializeSettings(scrobbler, player, api, ui) {
     const signUpBtn = document.getElementById('email-signup-btn');
     const resetPasswordBtn = document.getElementById('reset-password-btn');
 
+    const authForm = authModal?.querySelector('.email-auth-form:not(#email-verify-form)');
+    const verifyForm = document.getElementById('email-verify-form');
+    const verifyAddress = document.getElementById('email-verify-address');
+    const codeInput = document.getElementById('auth-code');
+    const verifyError = document.getElementById('email-verify-error');
+    const verifyBtn = document.getElementById('email-verify-btn');
+    const resendBtn = document.getElementById('email-verify-resend');
+    const authTitle = authModal?.querySelector('.modal-title');
+    const authDescription = authModal?.querySelector('.modal-description');
+    const authCopy = { title: authTitle?.textContent, description: authDescription?.textContent };
+    let pendingVerification = null;
+    let resendTimer = null;
+
+    const setVerifyError = (message) => {
+        if (!verifyError) return;
+        verifyError.textContent = message || '';
+        verifyError.hidden = !message;
+    };
+
+    const startResendCooldown = () => {
+        if (!resendBtn) return;
+        clearInterval(resendTimer);
+        let left = 60;
+        const tick = () => {
+            resendBtn.disabled = left > 0;
+            resendBtn.textContent = left > 0 ? `Send a new code (${left}s)` : 'Send a new code';
+            if (left-- <= 0) clearInterval(resendTimer);
+        };
+        tick();
+        resendTimer = setInterval(tick, 1000);
+    };
+
+    const showVerification = (email, password) => {
+        if (!authForm || !verifyForm) return;
+        pendingVerification = { email, password };
+        authForm.hidden = true;
+        verifyForm.hidden = false;
+        verifyAddress.textContent = email;
+        if (authTitle) authTitle.textContent = 'Check your email';
+        if (authDescription) authDescription.textContent = 'A one-time step to confirm this address is yours.';
+        codeInput.value = '';
+        setVerifyError('');
+        startResendCooldown();
+        codeInput.focus();
+    };
+
+    const resetAuthModal = () => {
+        pendingVerification = null;
+        clearInterval(resendTimer);
+        if (authForm) authForm.hidden = false;
+        if (verifyForm) verifyForm.hidden = true;
+        if (authTitle) authTitle.textContent = authCopy.title;
+        if (authDescription) authDescription.textContent = authCopy.description;
+    };
+
+    const finishEmailAuth = () => {
+        authModal.classList.remove('active');
+        emailInput.value = '';
+        passwordInput.value = '';
+        resetAuthModal();
+    };
+
     if (toggleEmailBtn && authModal) {
         toggleEmailBtn.addEventListener('click', () => {
             authModal.classList.add('active');
@@ -149,48 +218,82 @@ export async function initializeSettings(scrobbler, player, api, ui) {
     }
 
     if (authModal) {
-        const closeAuthModal = () => authModal.classList.remove('active');
+        const closeAuthModal = () => {
+            authModal.classList.remove('active');
+            resetAuthModal();
+        };
         authModalCloseBtn?.addEventListener('click', closeAuthModal);
         authModal.querySelector('.modal-overlay')?.addEventListener('click', closeAuthModal);
     }
 
-    if (signInBtn) {
-        signInBtn.addEventListener('click', async () => {
-            const email = emailInput.value;
-            const password = passwordInput.value;
-            if (!email || !password) {
-                alert('Please enter both email and password.');
-                return;
-            }
-            try {
-                await authManager.signInWithEmail(email, password);
-                authModal.classList.remove('active');
-                emailInput.value = '';
-                passwordInput.value = '';
-            } catch {
-                // Error handled in authManager
-            }
-        });
-    }
+    const emailAuth = (action) => async () => {
+        const email = emailInput.value.trim();
+        const password = passwordInput.value;
+        if (!email || !password) {
+            alert('Please enter both email and password.');
+            return;
+        }
+        try {
+            await action(email, password);
+            finishEmailAuth();
+        } catch (error) {
+            if (error?.code === 'EMAIL_NOT_VERIFIED') showVerification(email, password);
+        }
+    };
 
-    if (signUpBtn) {
-        signUpBtn.addEventListener('click', async () => {
-            const email = emailInput.value;
-            const password = passwordInput.value;
-            if (!email || !password) {
-                alert('Please enter both email and password.');
-                return;
+    signInBtn?.addEventListener(
+        'click',
+        emailAuth((email, password) => authManager.signInWithEmail(email, password))
+    );
+    signUpBtn?.addEventListener(
+        'click',
+        emailAuth((email, password) => authManager.signUpWithEmail(email, password))
+    );
+
+    const submitCode = async () => {
+        if (!pendingVerification || verifyBtn.disabled) return;
+        const code = codeInput.value.replace(/\D/g, '');
+        if (code.length !== 6) {
+            setVerifyError('Enter the 6-digit code.');
+            return;
+        }
+        setVerifyError('');
+        verifyBtn.disabled = true;
+        try {
+            await authManager.verifyEmailCode(pendingVerification.email, pendingVerification.password, code);
+            finishEmailAuth();
+        } catch (error) {
+            setVerifyError(error.message);
+            codeInput.select();
+        } finally {
+            verifyBtn.disabled = false;
+        }
+    };
+
+    verifyBtn?.addEventListener('click', submitCode);
+    codeInput?.addEventListener('input', () => {
+        const digits = codeInput.value.replace(/\D/g, '').slice(0, 6);
+        if (codeInput.value !== digits) codeInput.value = digits;
+        if (digits.length === 6) void submitCode();
+    });
+
+    resendBtn?.addEventListener('click', async () => {
+        if (!pendingVerification) return;
+        const { email, password } = pendingVerification;
+        try {
+            await authManager.signInWithEmail(email, password);
+            finishEmailAuth();
+        } catch (error) {
+            if (error?.code === 'EMAIL_NOT_VERIFIED') {
+                setVerifyError('');
+                startResendCooldown();
+            } else {
+                resetAuthModal();
             }
-            try {
-                await authManager.signUpWithEmail(email, password);
-                authModal.classList.remove('active');
-                emailInput.value = '';
-                passwordInput.value = '';
-            } catch {
-                // Error handled in authManager
-            }
-        });
-    }
+        }
+    });
+
+    document.getElementById('email-verify-back')?.addEventListener('click', resetAuthModal);
 
     if (resetPasswordBtn) {
         resetPasswordBtn.addEventListener('click', async () => {
@@ -960,98 +1063,16 @@ export async function initializeSettings(scrobbler, player, api, ui) {
         });
     }
 
-    const deezerFallbackToggle = document.getElementById('deezer-fallback-toggle');
-    if (deezerFallbackToggle) {
-        deezerFallbackToggle.checked = deezerFallbackSettings.isEnabled();
-        deezerFallbackToggle.addEventListener('change', (e) => {
-            deezerFallbackSettings.setEnabled(e.target.checked);
-        });
-    }
-
-    const deezerApiBaseUrlInput = document.getElementById('deezer-fallback-api-base-url');
-    if (deezerApiBaseUrlInput) {
-        deezerApiBaseUrlInput.value = deezerFallbackSettings.getApiBaseUrl();
-        deezerApiBaseUrlInput.addEventListener('change', (e) => {
-            deezerFallbackSettings.setApiBaseUrl(e.target.value.trim());
-        });
-    }
-
     // Streaming Quality setting
     const streamingQualitySetting = document.getElementById('streaming-quality-setting');
     if (streamingQualitySetting) {
-        const storedAdaptiveQuality = localStorage.getItem('adaptive-playback-quality') || 'auto';
-        const savedAdaptiveQuality =
-            storedAdaptiveQuality === 'DOLBY_ATMOS' ? 'DOLBY_ATMOS_EAC3_HIGH' : storedAdaptiveQuality;
-        if (storedAdaptiveQuality !== savedAdaptiveQuality) {
-            localStorage.setItem('adaptive-playback-quality', savedAdaptiveQuality);
-            localStorage.setItem('playback-quality', savedAdaptiveQuality);
-        }
-
-        // Map the stored auto state to the dropdown, or if it doesn't match an option, use the playback-quality value
-        const optionExists = Array.from(streamingQualitySetting.options).some(
-            (opt) => opt.value === savedAdaptiveQuality
-        );
-        streamingQualitySetting.value = optionExists
-            ? savedAdaptiveQuality
-            : localStorage.getItem('playback-quality') || 'auto';
-
-        // Apply initially
-        if (player.forceQuality) player.forceQuality(streamingQualitySetting.value);
-        const apiQuality = streamingQualitySetting.value === 'auto' ? 'HI_RES_LOSSLESS' : streamingQualitySetting.value;
-        player.setQuality(localStorage.getItem('playback-quality') || apiQuality);
-
-        const sourcesDescription = document.getElementById('streaming-quality-sources');
-        const atmosWarning = document.getElementById('atmos-streaming-warning');
-        const atmosWarningText = document.getElementById('atmos-streaming-warning-text');
-        const updateStreamingQualityDetails = () => {
-            const option = streamingQualitySetting.selectedOptions?.[0];
-            if (sourcesDescription) {
-                sourcesDescription.textContent = option?.dataset.sources
-                    ? `Supported sources: ${option.dataset.sources}`
-                    : 'Default playback quality for streams';
-            }
-
-            const isAc4 = streamingQualitySetting.value.startsWith('DOLBY_ATMOS_AC4_');
-            const isEac3 = streamingQualitySetting.value.startsWith('DOLBY_ATMOS_EAC3_');
-            const supported = canBrowserStreamAtmosQuality(streamingQualitySetting.value);
-            const showWarning = isAc4 || (isEac3 && !supported);
-            if (atmosWarning) atmosWarning.style.display = showWarning ? '' : 'none';
-            if (showWarning && atmosWarningText) {
-                atmosWarningText.textContent = supported
-                    ? 'AC-4 streaming support is experimental and may still fail in this browser. AC-4 downloads remain available.'
-                    : `This browser does not report ${isAc4 ? 'AC-4' : 'E-AC-3'} playback support, so this quality cannot be streamed here. You can still use it for downloads.`;
-            }
-        };
-        updateStreamingQualityDetails();
+        localStorage.removeItem('adaptive-playback-quality');
+        streamingQualitySetting.value = player.quality;
+        if (streamingQualitySetting.value !== player.quality) streamingQualitySetting.value = 'LOSSLESS';
 
         streamingQualitySetting.addEventListener('change', (e) => {
-            const val = e.target.value;
-
-            // Set adaptive DASH quality
-            localStorage.setItem('adaptive-playback-quality', val);
-            if (player.forceQuality) player.forceQuality(val);
-
-            // Set fallback API quality
-            const newApiQuality = val === 'auto' ? 'HI_RES_LOSSLESS' : val;
-            player.setQuality(newApiQuality);
-            localStorage.setItem('playback-quality', newApiQuality);
-            updateStreamingQualityDetails();
-        });
-    }
-
-    const preferDolbyAtmosToggle = document.getElementById('prefer-dolby-atmos-toggle');
-    if (preferDolbyAtmosToggle) {
-        preferDolbyAtmosToggle.checked = preferDolbyAtmosSettings.isEnabled();
-        preferDolbyAtmosToggle.addEventListener('change', (e) => {
-            preferDolbyAtmosSettings.setEnabled(e.target.checked);
-        });
-    }
-
-    const nativeOsAtmosToggle = document.getElementById('native-os-atmos-toggle');
-    if (nativeOsAtmosToggle) {
-        nativeOsAtmosToggle.checked = nativeOsAtmosSettings.isEnabled();
-        nativeOsAtmosToggle.addEventListener('change', (e) => {
-            nativeOsAtmosSettings.setEnabled(e.target.checked);
+            player.setQuality(e.target.value);
+            localStorage.setItem('playback-quality', e.target.value);
         });
     }
 
@@ -1060,11 +1081,6 @@ export async function initializeSettings(scrobbler, player, api, ui) {
     if (downloadQualitySetting) {
         // Assign categories to the static (native) options already in the HTML
         const staticCategories = {
-            DOLBY_ATMOS_EAC3_HIGH: 'Immersive',
-            DOLBY_ATMOS_EAC3_LOW: 'Immersive',
-            DOLBY_ATMOS_AC4_HIGH: 'Immersive',
-            DOLBY_ATMOS_AC4_LOW: 'Immersive',
-            HI_RES_LOSSLESS: 'Lossless',
             LOSSLESS: 'Lossless',
             HIGH: 'AAC',
             LOW: 'AAC',
@@ -1098,9 +1114,9 @@ export async function initializeSettings(scrobbler, player, api, ui) {
             const m = text.match(/(\d+)\s*kbps/i);
             return m ? parseInt(m[1], 10) : Infinity;
         };
-        const categoryOrder = ['Immersive', 'Lossless', 'AAC', 'MP3', 'OGG', 'Opus'];
+        const categoryOrder = ['Lossless', 'AAC', 'MP3', 'OGG', 'Opus'];
         allOptions.sort((a, b) => {
-            if (a.category === b.category && (a.category === 'Immersive' || a.category === 'Lossless')) return 0;
+            if (a.category === b.category && a.category === 'Lossless') return 0;
             const ai = categoryOrder.indexOf(a.category);
             const bi = categoryOrder.indexOf(b.category);
             const categoryDiff = (ai === -1 ? categoryOrder.length : ai) - (bi === -1 ? categoryOrder.length : bi);
@@ -1156,7 +1172,7 @@ export async function initializeSettings(scrobbler, player, api, ui) {
     function updateLosslessContainerVisibility() {
         if (!losslessContainerSettingItem) return;
         const quality = downloadQualitySettings.getQuality();
-        const isLossless = quality === 'LOSSLESS' || quality === 'HI_RES_LOSSLESS';
+        const isLossless = quality === 'LOSSLESS';
         losslessContainerSettingItem.style.display = isLossless ? '' : 'none';
     }
 
@@ -1201,19 +1217,7 @@ export async function initializeSettings(scrobbler, player, api, ui) {
             // Re-render queue if available, but don't force navigation to library
             if (window.renderQueueFunction) await window.renderQueueFunction();
 
-            if (player && player.currentTrack) {
-                const track = player.currentTrack;
-                const trackTitle = getTrackTitle(track);
-                const titleEl = document.querySelector('.now-playing-bar .title');
-                if (titleEl) {
-                    const qualityBadge = createQualityBadgeHTML(track);
-                    titleEl.innerHTML = `${escapeHtml(trackTitle)} ${qualityBadge}`;
-
-                    if (player.updateAdaptiveQualityBadge) {
-                        player.updateAdaptiveQualityBadge();
-                    }
-                }
-            }
+            player?.updateNowPlayingTitle?.();
         });
     }
 
@@ -1380,14 +1384,6 @@ export async function initializeSettings(scrobbler, player, api, ui) {
         });
     }
 
-    const gaplessPlaybackToggle = document.getElementById('gapless-playback-toggle');
-    if (gaplessPlaybackToggle) {
-        gaplessPlaybackToggle.checked = gaplessPlaybackSettings.isEnabled();
-        gaplessPlaybackToggle.addEventListener('change', (e) => {
-            gaplessPlaybackSettings.setEnabled(e.target.checked);
-        });
-    }
-
     // ReplayGain Settings
     const replayGainMode = document.getElementById('replay-gain-mode');
     if (replayGainMode) {
@@ -1424,7 +1420,6 @@ export async function initializeSettings(scrobbler, player, api, ui) {
     // ========================================
     const binauralToggle = document.getElementById('binaural-dsp-toggle');
     const binauralContainer = document.getElementById('binaural-dsp-container');
-    const binauralAutoSpatialToggle = document.getElementById('binaural-auto-spatial-toggle');
     const binauralCrossfeedToggle = document.getElementById('binaural-crossfeed-toggle');
     const binauralCrossfeedLevel = document.getElementById('binaural-crossfeed-level');
     const crossfeedLevelRow = document.getElementById('crossfeed-level-row');
@@ -1443,13 +1438,6 @@ export async function initializeSettings(scrobbler, player, api, ui) {
             const enabled = e.target.checked;
             binauralContainer.style.display = enabled ? 'block' : 'none';
             await audioContextManager.toggleBinaural(enabled);
-        });
-    }
-
-    if (binauralAutoSpatialToggle) {
-        binauralAutoSpatialToggle.checked = binauralDspSettings.getAutoEnableForSpatial();
-        binauralAutoSpatialToggle.addEventListener('change', (e) => {
-            binauralDspSettings.setAutoEnableForSpatial(e.target.checked);
         });
     }
 
@@ -5958,15 +5946,6 @@ export async function initializeSettings(scrobbler, player, api, ui) {
         });
     }
 
-    // Artist Banners Toggle
-    const artistBannersToggle = document.getElementById('artist-banners-toggle');
-    if (artistBannersToggle) {
-        artistBannersToggle.checked = artistBannerSettings.isEnabled();
-        artistBannersToggle.addEventListener('change', (e) => {
-            artistBannerSettings.setEnabled(e.target.checked);
-        });
-    }
-
     // Compact Album Toggle
     const compactAlbumToggle = document.getElementById('compact-album-toggle');
     if (compactAlbumToggle) {
@@ -5992,6 +5971,57 @@ export async function initializeSettings(scrobbler, player, api, ui) {
         downloadLyricsToggle.addEventListener('change', (e) => {
             lyricsSettings.setDownloadLyrics(e.target.checked);
         });
+    }
+
+    const preferSyncToggle = document.getElementById('lyrics-prefer-sync-toggle');
+    if (preferSyncToggle) {
+        preferSyncToggle.checked = lyricsSettings.preferBestSync();
+        preferSyncToggle.addEventListener('change', (e) => lyricsSettings.setPreferBestSync(e.target.checked));
+    }
+
+    const providerList = document.getElementById('lyrics-provider-order');
+    if (providerList) {
+        const names = Object.fromEntries(lyricsSettings.PROVIDERS);
+        const render = () => {
+            const order = lyricsSettings.getProviderOrder();
+            providerList.replaceChildren(
+                ...order.map((key, i) => {
+                    const li = document.createElement('li');
+                    const label = document.createElement('span');
+                    label.textContent = names[key];
+                    const btn = (dir, text, title, disabled) => {
+                        const b = document.createElement('button');
+                        b.type = 'button';
+                        b.className = 'lyrics-provider-move';
+                        b.textContent = text;
+                        b.title = title;
+                        b.setAttribute('aria-label', `${title}: ${names[key]}`);
+                        b.disabled = disabled;
+                        b.dataset.index = i;
+                        b.dataset.dir = dir;
+                        return b;
+                    };
+                    li.append(label, btn(-1, '↑', 'Move up', i === 0), btn(1, '↓', 'Move down', i === order.length - 1));
+                    return li;
+                })
+            );
+        };
+        providerList.addEventListener('click', (e) => {
+            const b = e.target.closest('.lyrics-provider-move');
+            if (!b || b.disabled) return;
+            const order = lyricsSettings.getProviderOrder();
+            const i = Number(b.dataset.index);
+            const j = i + Number(b.dataset.dir);
+            [order[i], order[j]] = [order[j], order[i]];
+            lyricsSettings.setProviderOrder(order);
+            render();
+            providerList.querySelector(`[data-index="${j}"][data-dir="${b.dataset.dir}"]:not(:disabled)`)?.focus();
+        });
+        document.getElementById('lyrics-provider-reset')?.addEventListener('click', () => {
+            localStorage.removeItem(lyricsSettings.PROVIDER_ORDER);
+            render();
+        });
+        render();
     }
 
     // Romaji Lyrics Toggle
@@ -6045,34 +6075,16 @@ export async function initializeSettings(scrobbler, player, api, ui) {
         });
     }
 
-    // Fullscreen Cover Vanilla Tilt Toggle
-    const fullscreenCoverVanillaTiltToggle = document.getElementById('fullscreen-cover-vanilla-tilt-toggle');
-    if (fullscreenCoverVanillaTiltToggle) {
-        fullscreenCoverVanillaTiltToggle.checked = fullscreenCoverVanillaTiltSettings.isEnabled();
-        fullscreenCoverVanillaTiltToggle.addEventListener('change', (e) => {
-            fullscreenCoverVanillaTiltSettings.setEnabled(e.target.checked);
-            window.dispatchEvent(new CustomEvent('fullscreen-cover-settings-changed'));
-        });
+    const connectToggle = document.getElementById('connect-toggle');
+    if (connectToggle) {
+        connectToggle.checked = connectSettings.isEnabled();
+        connectToggle.addEventListener('change', (e) => deviceConnect.setEnabled(e.target.checked));
     }
-
-    // Fullscreen Cover Tilt Distance
-    const fullscreenCoverTiltDistanceSlider = document.getElementById('fullscreen-cover-tilt-distance');
-    if (fullscreenCoverTiltDistanceSlider) {
-        fullscreenCoverTiltDistanceSlider.value = fullscreenCoverTiltDistanceSettings.getValue();
-        fullscreenCoverTiltDistanceSlider.addEventListener('input', (e) => {
-            fullscreenCoverTiltDistanceSettings.setValue(parseInt(e.target.value));
-            window.dispatchEvent(new CustomEvent('fullscreen-cover-settings-changed'));
-        });
-    }
-
-    // Fullscreen Cover Tilt Speed
-    const fullscreenCoverTiltSpeedSlider = document.getElementById('fullscreen-cover-tilt-speed');
-    if (fullscreenCoverTiltSpeedSlider) {
-        fullscreenCoverTiltSpeedSlider.value = fullscreenCoverTiltSpeedSettings.getValue();
-        fullscreenCoverTiltSpeedSlider.addEventListener('input', (e) => {
-            fullscreenCoverTiltSpeedSettings.setValue(parseInt(e.target.value));
-            window.dispatchEvent(new CustomEvent('fullscreen-cover-settings-changed'));
-        });
+    const connectName = document.getElementById('connect-device-name');
+    if (connectName) {
+        connectName.placeholder = defaultDeviceName();
+        connectName.value = localStorage.getItem('connect-device-name') || '';
+        connectName.addEventListener('change', (e) => deviceConnect.rename(e.target.value));
     }
 
     // Waveform Toggle
@@ -6095,6 +6107,8 @@ export async function initializeSettings(scrobbler, player, api, ui) {
         });
     }
 
+    initializeExclusiveMode(player);
+
     const crossfadeToggle = document.getElementById('crossfade-toggle');
     const crossfadeDuration = document.getElementById('crossfade-duration');
     if (crossfadeToggle) {
@@ -6103,15 +6117,6 @@ export async function initializeSettings(scrobbler, player, api, ui) {
             crossfadeSettings.setEnabled(e.target.checked);
             if (crossfadeDuration) crossfadeDuration.disabled = !e.target.checked;
             if (e.target.checked) {
-                const candidate = player.getNextCrossfadeCandidate?.();
-                const cachedStreamInfo = candidate ? player.preloadCache?.get(candidate.track.id) : null;
-                if (
-                    cachedStreamInfo &&
-                    player.isCrossfadeShakaStream?.(cachedStreamInfo) &&
-                    !cachedStreamInfo.crossfadeShakaPlayer
-                ) {
-                    player.preloadCache.delete(candidate.track.id);
-                }
                 player.preloadNextTracks?.();
                 void player.checkPreloadConditions?.();
             }
@@ -6183,6 +6188,7 @@ export async function initializeSettings(scrobbler, player, api, ui) {
     const visualizerModeSetting = document.getElementById('visualizer-mode-setting');
     const visualizerSmartIntensitySetting = document.getElementById('visualizer-smart-intensity-setting');
     const visualizerSensitivitySetting = document.getElementById('visualizer-sensitivity-setting');
+    const visualizerDimmingSetting = document.getElementById('visualizer-dimming-setting');
     const visualizerPresetSetting = document.getElementById('visualizer-preset-setting');
     const visualizerPresetSelect = document.getElementById('visualizer-preset-select');
 
@@ -6252,6 +6258,7 @@ export async function initializeSettings(scrobbler, player, api, ui) {
         if (visualizerModeSetting) visualizerModeSetting.style.display = display;
         if (visualizerSmartIntensitySetting) visualizerSmartIntensitySetting.style.display = display;
         if (visualizerSensitivitySetting) visualizerSensitivitySetting.style.display = display;
+        if (visualizerDimmingSetting) visualizerDimmingSetting.style.display = display;
         if (visualizerPresetSetting) visualizerPresetSetting.style.display = display;
 
         // Also update Butterchurn specific visibility
@@ -7058,71 +7065,31 @@ export async function initializeSettings(scrobbler, player, api, ui) {
     // Reset Local Data Button
     const resetLocalDataBtn = document.getElementById('reset-local-data-btn');
     if (resetLocalDataBtn) {
-        resetLocalDataBtn.addEventListener('click', async () => {
-            if (
-                confirm(
-                    'WARNING: This will clear all local data including settings, cache, and library.\n\nAre you sure you want to continue?\n\n(Cloud-synced data will not be affected)'
-                )
-            ) {
-                try {
-                    // Clear all localStorage
-                    const keysToPreserve = [];
-                    // Optionally preserve certain keys if needed
-
-                    // Get all keys
-                    const allKeys = Object.keys(localStorage);
-
-                    // Clear each key except preserved ones
-                    allKeys.forEach((key) => {
-                        if (!keysToPreserve.includes(key)) {
-                            localStorage.removeItem(key);
-                        }
-                    });
-
-                    // Clear IndexedDB - try to clear individual stores, fallback to deleting database
-                    try {
-                        const stores = [
-                            'favorites_tracks',
-                            'favorites_videos',
-                            'favorites_albums',
-                            'favorites_artists',
-                            'favorites_playlists',
-                            'favorites_mixes',
-                            'history_tracks',
-                            'user_playlists',
-                            'user_folders',
-                            'settings',
-                            'pinned_items',
-                        ];
-
-                        for (const storeName of stores) {
+        resetLocalDataBtn.addEventListener('click', () => {
+            createModal({
+                title: 'Reset Local Data',
+                description: 'Cloud-synced data will not be affected.',
+                content: `<p>This will clear all local data including settings, cache, ${offlineSupported ? 'library and offline downloads' : 'and library'}.</p><p>Are you sure you want to continue?</p>`,
+                size: 'sm',
+                actions: [
+                    { label: 'Cancel' },
+                    {
+                        label: 'Reset',
+                        variant: 'danger',
+                        onClick: async ({ body }) => {
                             try {
-                                await db.performTransaction(storeName, 'readwrite', (store) => store.clear());
-                            } catch {
-                                // Store might not exist, continue
+                                await clearOffline().catch((e) => console.warn('[offline] clear failed', e));
+                                localStorage.setItem('monochrome-reset-pending', '1');
+                                window.location.reload();
+                            } catch (error) {
+                                console.error('Failed to reset local data:', error);
+                                body.textContent = 'Failed to reset local data: ' + error.message;
+                                return false;
                             }
-                        }
-                    } catch (dbError) {
-                        console.log('Could not clear IndexedDB stores:', dbError);
-                        // Try to delete the entire database as fallback
-                        try {
-                            const deleteRequest = indexedDB.deleteDatabase('MonochromeDB');
-                            await new Promise((resolve, reject) => {
-                                deleteRequest.onsuccess = resolve;
-                                deleteRequest.onerror = reject;
-                            });
-                        } catch (deleteError) {
-                            console.log('Could not delete IndexedDB:', deleteError);
-                        }
-                    }
-
-                    alert('All local data has been cleared. The app will now reload.');
-                    window.location.reload();
-                } catch (error) {
-                    console.error('Failed to reset local data:', error);
-                    alert('Failed to reset local data: ' + error.message);
-                }
-            }
+                        },
+                    },
+                ],
+            });
         });
     }
 
@@ -7134,6 +7101,122 @@ export async function initializeSettings(scrobbler, player, api, ui) {
 
     // Blocked Content Management
     initializeBlockedContentManager();
+}
+
+const EXCLUSIVE_LOCKED_INPUTS = [
+    'crossfade-toggle',
+    'crossfade-duration',
+    'silence-removal-toggle',
+    'playback-speed-slider',
+    'preserve-pitch-toggle',
+    'replay-gain-mode',
+    'replay-gain-preamp',
+    'mono-audio-toggle',
+    'binaural-dsp-toggle',
+    'equalizer-enabled-toggle',
+];
+const EXCLUSIVE_LOCKED_CONTAINERS = ['binaural-dsp-container', 'equalizer-container'];
+
+const EXCLUSIVE_REASONS = {
+    busy: 'device busy',
+    'not-allowed': 'exclusive mode not allowed by the device',
+    format: 'format not supported',
+    unavailable: 'device unavailable',
+    stalled: 'device not responding',
+    resources: 'not enough system resources',
+    stream: 'stream error',
+};
+
+const formatKhz = (hz) => `${Number((hz / 1000).toFixed(1))} kHz`;
+
+function describeOutput(st) {
+    if (st.web) return { text: 'Shared/web playback', tone: 'warn' };
+    if (st.mode !== 'exclusive') {
+        const why = st.reason ? EXCLUSIVE_REASONS[st.reason] || st.reason : null;
+        return { text: why ? `Shared mode (${why})` : 'Shared mode', tone: why ? 'warn' : '' };
+    }
+    const rate = formatKhz(st.sampleRate);
+    const depth = st.format === 'float32' ? '32-bit float' : `${st.bits}-bit`;
+    let text;
+    let tone = 'warn';
+    if (st.bitPerfect) {
+        text = `Bit-perfect: ${st.srcBits || st.bits}-bit / ${rate}`;
+        tone = 'ok';
+    } else if (st.resampled) {
+        text = `Exclusive (resampled to ${rate})`;
+    } else if (!st.srcRate) {
+        text = `Exclusive: ${depth} / ${rate}`;
+        tone = 'ok';
+    } else {
+        const why =
+            st.lossless === false ? 'lossy source' : st.srcBits > st.bits ? `dithered to ${st.bits}-bit` : 'converted';
+        text = `Exclusive: ${depth} / ${rate} (not bit-perfect: ${why})`;
+    }
+    if (!st.hwVolume) text += ' · volume fixed at 100%';
+    return { text, tone };
+}
+
+function setExclusiveLock(locked) {
+    const items = new Set();
+    for (const id of EXCLUSIVE_LOCKED_INPUTS) {
+        const item = document.getElementById(id)?.closest('.setting-item');
+        if (item) items.add(item);
+    }
+    for (const id of EXCLUSIVE_LOCKED_CONTAINERS) {
+        const el = document.getElementById(id);
+        if (el) items.add(el);
+    }
+    for (const el of items) {
+        el.classList.toggle('exclusive-locked', locked);
+        el.inert = locked;
+        const info = el.classList.contains('setting-item') ? el.querySelector('.info') : null;
+        let note = info?.querySelector('.exclusive-locked-note');
+        if (locked && info && !note) {
+            note = document.createElement('span');
+            note.className = 'exclusive-locked-note';
+            note.textContent = 'Bypassed in exclusive mode for bit-perfect output';
+            info.appendChild(note);
+        } else if (!locked) {
+            note?.remove();
+        }
+    }
+}
+
+function initializeExclusiveMode(player) {
+    const item = document.getElementById('exclusive-mode-setting');
+    const toggle = document.getElementById('exclusive-mode-toggle');
+    const status = document.getElementById('exclusive-mode-status');
+    if (!isWindowsDesktop || !item || !toggle) return;
+    item.style.display = '';
+    toggle.checked = exclusiveModeSettings.isEnabled();
+    let wasExclusive = null;
+    const render = (st = getOutputStatus()) => {
+        const on = toggle.checked;
+        const { text, tone } = on ? describeOutput(st) : { text: '', tone: '' };
+        if (status) {
+            status.textContent = text;
+            status.classList.toggle('ok', tone === 'ok');
+            status.classList.toggle('warn', tone === 'warn');
+        }
+        const exclusive = on && st.exclusive;
+        setExclusiveLock(exclusive);
+        if (exclusive !== wasExclusive) {
+            wasExclusive = exclusive;
+            player?.applyReplayGain?.();
+        }
+    };
+    toggle.addEventListener('change', (e) => {
+        exclusiveModeSettings.setEnabled(e.target.checked);
+        if (status && e.target.checked) {
+            status.textContent = 'Opening exclusive output…';
+            status.classList.remove('ok', 'warn');
+        }
+        void setExclusiveMode(e.target.checked).then(() => {
+            if (!e.target.checked) render();
+        });
+    });
+    window.addEventListener('native-output', (e) => render(e.detail));
+    render();
 }
 
 function initializeFontSettings() {
@@ -7429,7 +7512,7 @@ function filterSettings(query) {
             const labelText = label?.textContent?.toLowerCase() || '';
             const descriptionText = description?.textContent?.toLowerCase() || '';
 
-            const matches = labelText.includes(query) || descriptionText.includes(query);
+            const matches = !item.closest('.trimmed') && (labelText.includes(query) || descriptionText.includes(query));
 
             if (matches) {
                 item.style.display = '';

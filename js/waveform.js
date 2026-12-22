@@ -1,13 +1,10 @@
 // js/waveform.js
-
-const MAX_DECODE_BYTES = 120 * 1024 * 1024;
+import { isNativeAudio, nativePeaks } from './native-audio.js';
 
 export class WaveformGenerator {
     constructor() {
         this.cache = new Map();
         this.sampleCache = new Map();
-        this.generatedCache = new Map();
-        this.pendingGenerations = new Map();
     }
 
     async loadWaveformData(waveformObj, trackId) {
@@ -203,28 +200,53 @@ export class WaveformGenerator {
         };
     }
 
-    async getWaveform(url, trackId, { signal } = {}) {
+    async generateWaveformData(url, trackId, durationHint = null) {
+        if (!url) return null;
+        const key = `gen:${trackId}`;
+        if (this.sampleCache.has(key)) return this.sampleCache.get(key);
+        const wf = await this.getWaveform(url, key);
+        if (!wf?.peaks?.length) return null;
+        const bars = document.createElement('canvas');
+        bars.width = 1000;
+        bars.height = 56;
+        this.drawWaveform(bars, wf.peaks);
+        const canvas = document.createElement('canvas');
+        canvas.width = bars.width;
+        canvas.height = bars.height;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#f2f2f2';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.drawImage(bars, 0, 0);
+        const result = {
+            pngUrl: canvas.toDataURL('image/png'),
+            jsonUrl: null,
+            samples: Array.from(wf.peaks, (p) => Math.round(p * 255)),
+            durationSeconds: wf.duration || durationHint || null,
+        };
+        this.sampleCache.set(key, result);
+        return result;
+    }
+
+    async getWaveform(url, trackId) {
         if (this.cache.has(trackId)) {
             return this.cache.get(trackId);
         }
 
+        if (isNativeAudio) {
+            try {
+                const result = await nativePeaks(url);
+                this.cache.set(trackId, result);
+                return result;
+            } catch (error) {
+                console.warn('Native waveform failed, falling back:', error);
+            }
+        }
+
         try {
-            const audioContext = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, 1, 44100);
-            // tracks.monochrome.st intermittently 500s, and answers the browser's cache
-            // revalidation with 500 too, so bypass the HTTP cache and retry server errors.
-            let response = null;
-            for (let attempt = 0; attempt < 3; attempt++) {
-                if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 800 * attempt));
-                response = await fetch(url, { signal, cache: 'no-store' });
-                if (response.status < 500) break;
-                response.body?.cancel().catch(() => {});
-            }
-            if (!response?.ok) return null;
-            // Decoding holds the whole track as float PCM; skip files that would need hundreds of MB.
-            if (Number(response.headers.get('content-length')) > MAX_DECODE_BYTES) {
-                response.body?.cancel().catch(() => {});
-                return null;
-            }
+            const audioContext = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, 1, 8000);
+            const response = await fetch(url);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const arrayBuffer = await response.arrayBuffer();
             const audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
 
@@ -233,59 +255,8 @@ export class WaveformGenerator {
             this.cache.set(trackId, result);
             return result;
         } catch (error) {
-            if (error?.name !== 'AbortError') console.warn('Waveform generation failed:', error);
+            console.error('Waveform generation failed:', error);
             return null;
-        }
-    }
-
-    // Fallback for sources that ship no waveform (tracks.monochrome.st): decode the stream
-    // itself and render it in the same format as SoundCloud's PNG (black on transparent),
-    // so the seekbar and silence detection use it unchanged. Costs a second download.
-    async generateFromStream(streamInfo, trackId, { signal } = {}) {
-        if (!trackId || streamInfo?.playbackType !== 'direct' || !streamInfo.url) return null;
-        let url;
-        try {
-            url = new URL(streamInfo.url, window.location.href);
-        } catch {
-            return null;
-        }
-        if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-
-        if (this.generatedCache.has(trackId)) return this.generatedCache.get(trackId);
-        if (this.pendingGenerations.has(trackId)) return this.pendingGenerations.get(trackId);
-
-        const generation = (async () => {
-            const waveform = await this.getWaveform(url.href, trackId, { signal });
-            if (!waveform?.peaks?.length) return null;
-
-            // 400 bars stay distinct at seekbar size; the curve adds contrast to the drawing
-            // only, so silence detection keeps the linear levels in `samples`.
-            const canvas = document.createElement('canvas');
-            canvas.width = 1200;
-            canvas.height = 200;
-            this.drawWaveform(
-                canvas,
-                waveform.peaks.map((peak) => peak ** 1.5)
-            );
-            const result = {
-                pngUrl: this.createMaskImageUrl(canvas),
-                jsonUrl: null,
-                samples: Array.from(waveform.peaks, (peak) => Math.round(peak * 255)),
-                durationSeconds: waveform.duration || null,
-            };
-
-            this.generatedCache.set(trackId, result);
-            if (this.generatedCache.size > 30) {
-                this.generatedCache.delete(this.generatedCache.keys().next().value);
-            }
-            return result;
-        })();
-
-        this.pendingGenerations.set(trackId, generation);
-        try {
-            return await generation;
-        } finally {
-            this.pendingGenerations.delete(trackId);
         }
     }
 
@@ -297,19 +268,19 @@ export class WaveformGenerator {
         const step = Math.floor(length / numPeaks);
         const stride = 8;
 
-        // RMS rather than the absolute peak: modern masters hit near-full peaks almost
-        // everywhere, which draws as a solid block.
         for (let i = 0; i < numPeaks; i++) {
-            let sumSquares = 0;
-            let count = 0;
+            let max = 0;
             const start = i * step;
             const end = start + step;
             for (let j = start; j < end; j += stride) {
                 const datum = chanData[j];
-                sumSquares += datum * datum;
-                count++;
+                if (datum > max) {
+                    max = datum;
+                } else if (-datum > max) {
+                    max = -datum;
+                }
             }
-            peaks[i] = count > 0 ? Math.sqrt(sumSquares / count) : 0;
+            peaks[i] = max;
         }
 
         let maxPeak = 0;
