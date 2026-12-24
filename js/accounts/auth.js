@@ -15,7 +15,7 @@ export class AuthManager {
             this.user = {
                 $id: pb.authStore.model.id,
                 email: pb.authStore.model.email,
-                name: pb.authStore.model.name || pb.authStore.model.username
+                name: pb.authStore.model.name || pb.authStore.model.username,
             };
             this.updateUI(this.user);
             this.notifyListeners(this.user);
@@ -24,20 +24,20 @@ export class AuthManager {
             const params = new URLSearchParams(window.location.search);
             if (params.has('oauth')) {
                 // PocketBase doesn't strictly need us to do anything here if using popups,
-                // but if using redirects, we'd handle it. 
+                // but if using redirects, we'd handle it.
                 // For now, let's assume we're using the standard flow.
                 window.history.replaceState({}, '', window.location.pathname);
             }
             this.updateUI(null);
         }
-        
+
         // Listen to auth changes (login/logout from other tabs or same tab)
         pb.authStore.onChange((token, model) => {
             if (model) {
                 this.user = {
                     $id: model.id,
                     email: model.email,
-                    name: model.name || model.username
+                    name: model.name || model.username,
                 };
             } else {
                 this.user = null;
@@ -58,72 +58,30 @@ export class AuthManager {
         }
     }
 
+    // Opens the provider's popup; the authStore listener in init() picks up the login.
+    async _signInWithProvider(provider, label) {
+        try {
+            // Nothing may be awaited before this call, or browsers block the popup.
+            await pb.collection('users').authWithOAuth2({ provider });
+        } catch (error) {
+            console.error('Login failed:', error);
+            const notEnabled = /missing or invalid provider/i.test(error.originalError?.message);
+            alert(
+                `Login failed: ${notEnabled ? `${label} sign-in isn't enabled on the account server.` : error.message}`
+            );
+        }
+    }
+
     async signInWithGoogle() {
-        try {
-            // This will redirect to Google
-            await pb.collection('users').authWithOAuth2({ provider: 'google' });
-            // After successful login, the authStore is updated automatically
-        } catch (error) {
-            console.error('Login failed:', error);
-            alert(`Login failed: ${error.message}`);
-        }
+        return this._signInWithProvider('google', 'Google');
     }
 
     async signInWithGitHub() {
-        try {
-            await pb.collection('users').authWithOAuth2({ provider: 'github' });
-        } catch (error) {
-            console.error('Login failed:', error);
-            alert(`Login failed: ${error.message}`);
-        }
+        return this._signInWithProvider('github', 'GitHub');
     }
 
     async signInWithDiscord() {
-        try {
-            await pb.collection('users').authWithOAuth2({ provider: 'discord' });
-        } catch (error) {
-            console.error('Login failed:', error);
-            alert(`Login failed: ${error.message}`);
-        }
-    }
-
-    async signInWithGitHub() {
-        try {
-            auth.createOAuth2Session(
-                'github',
-                window.location.origin + '/index.html?oauth=1',
-                window.location.origin + '/login.html'
-            );
-        } catch (error) {
-            console.error('Login failed:', error);
-            alert(`Login failed: ${error.message}`);
-        }
-    }
-
-    async signInWithSpotify() {
-        try {
-            auth.createOAuth2Session(
-                'spotify',
-                window.location.origin + '/index.html?oauth=1',
-                window.location.origin + '/login.html'
-            );
-        } catch (error) {
-            console.error('Login failed:', error);
-            alert(`Login failed: ${error.message}`);
-        }
-    }
-
-    async signInWithDiscord() {
-        try {
-            auth.createOAuth2Session(
-                'discord',
-                window.location.origin + '/index.html?oauth=1',
-                window.location.origin + '/login.html'
-            );
-        } catch (error) {
-            console.error('Login failed:', error);
-            alert(`Login failed: ${error.message}`);
-        }
+        return this._signInWithProvider('discord', 'Discord');
     }
 
     async signInWithEmail(email, password) {
@@ -226,7 +184,6 @@ export class AuthManager {
             return;
         }
 
-
         if (user) {
             connectBtn.textContent = 'Sign Out';
             connectBtn.classList.add('danger');
@@ -238,7 +195,7 @@ export class AuthManager {
             if (githubBtn) githubBtn.style.display = 'none';
             if (discordBtn) discordBtn.style.display = 'none';
             if (statusText) statusText.textContent = `Signed in as ${user.email}`;
-            
+
             // Hide custom DB button if it's already set from environment
             const customDbBtn = document.getElementById('custom-db-btn');
             if (customDbBtn && window.__POCKETBASE_URL__) {
