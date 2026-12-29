@@ -12,6 +12,7 @@ import {
     waveformSettings,
     silenceRemovalSettings,
     crossfadeSettings,
+    pauseOnMuteSettings,
     donationPromptSettings,
     replayGainSettings,
     downloadQualitySettings,
@@ -6108,6 +6109,14 @@ export async function initializeSettings(scrobbler, player, api, ui) {
     }
 
     initializeExclusiveMode(player);
+
+    const pauseOnMuteToggle = document.getElementById('pause-on-mute-toggle');
+    if (pauseOnMuteToggle) {
+        pauseOnMuteToggle.checked = pauseOnMuteSettings.isEnabled();
+        pauseOnMuteToggle.addEventListener('change', (e) => {
+            pauseOnMuteSettings.setEnabled(e.target.checked);
+        });
+    }
 
     const crossfadeToggle = document.getElementById('crossfade-toggle');
     const crossfadeDuration = document.getElementById('crossfade-duration');
